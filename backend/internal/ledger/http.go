@@ -32,6 +32,7 @@ func Register(g *gin.RouterGroup, db *sqlx.DB) {
 	g.PATCH("/submissions/:id", h.save)
 	g.POST("/submissions/:id/cancel", h.cancel)
 	g.GET("/submissions", h.submissions)
+	g.GET("/submissions/export", h.exportSubmissions)
 	g.GET("/submissions/:id", h.submission)
 	g.GET("/submissions/:id/revisions", h.revisions)
 	g.GET("/submissions/:id/revisions/:revision_id", h.revision)

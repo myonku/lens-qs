@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/myonku/lens-qs-api/internal/formfields"
@@ -26,6 +27,9 @@ func ReadCatalog(ctx context.Context, db *sqlx.DB, version string) (formfields.F
 		return c, e
 	}
 	e = json.Unmarshal([]byte(raw), &c)
+	if e == nil && version == "2" && !slices.ContainsFunc(c.Fields, func(f formfields.Field) bool { return f.Path == "shift" }) {
+		c.Fields = append(c.Fields, formfields.ShiftField(len(c.Fields)+1))
+	}
 	return c, e
 }
 func Templates(ctx context.Context, db *sqlx.DB, operationID string) ([]Template, error) {
@@ -56,6 +60,9 @@ func Templates(ctx context.Context, db *sqlx.DB, operationID string) ([]Template
 		var layout []string
 		if e = json.Unmarshal([]byte(r.Layout), &layout); e != nil {
 			return nil, e
+		}
+		if !slices.Contains(layout, "shift") {
+			layout = append(layout, "shift")
 		}
 		out = append(out, Template{r.ID, r.Code, r.Label, r.Version, r.Schema, layout})
 	}

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,11 +17,104 @@ import (
 	"github.com/jmoiron/sqlx"
 	"github.com/myonku/lens-qs-api/internal/auth"
 	"github.com/myonku/lens-qs-api/internal/dictionary"
+	"github.com/myonku/lens-qs-api/internal/formfields"
 	"github.com/myonku/lens-qs-api/internal/ledger"
 	"github.com/myonku/lens-qs-api/internal/pkg/config"
 	"github.com/myonku/lens-qs-api/internal/store"
 	"github.com/myonku/lens-qs-api/internal/users"
+	"github.com/xuri/excelize/v2"
 )
+
+func TestSubmissionExportAndShift(t *testing.T) {
+	f := newAPI(t)
+	lot := f.lot()
+	a := f.group(lot.ID, f.op("A"), f.token)
+	b := f.group(lot.ID, f.op("B"), f.token)
+	saved := f.save(a.ID, "1", `{"shift":"  夜班 / 特别  ","counts":{"total_qty":10,"qualified_qty":7,"defect_qty":3},"lines":[{"seq":1,"defects":{"prick":{"concave":2,"convex":1},"scratch":{"convex":0}}},{"seq":2,"defects":{"prick":{"both":1}}}]}`)
+	f.save(a.ID, "2", `{"counts":{"total_qty":15,"qualified_qty":8,"defect_qty":7},"lines":[{"seq":1,"defects":{"prick":{"convex":5},"scratch":{"both":2}}}]}`)
+	f.save(b.ID, "1", `{"counts":{"total_qty":9}}`)
+	var current ledger.Detail
+	decode(t, f.call("GET", "/submissions/"+saved.Submission.ID, "", 200).Data, &current)
+	if current.Revision.Content.Shift == nil || *current.Revision.Content.Shift != "  夜班 / 特别  " {
+		t.Fatal("shift did not round trip")
+	}
+	f.call("PATCH", "/submissions/"+saved.Submission.ID, `{"expected_version":1,"patch":{"shift":null}}`, 200)
+	export := func(query string) *excelize.File {
+		req := httptest.NewRequest("GET", "/api/v2/submissions/export?"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+f.token)
+		w := httptest.NewRecorder()
+		f.r.ServeHTTP(w, req)
+		if w.Code != 200 ||
+			w.Header().Get("Content-Disposition") != `attachment; filename="submissions.xlsx"` ||
+			w.Header().Get("Content-Type") != "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" {
+			t.Fatalf("export: %d %s", w.Code, w.Body)
+		}
+		book, err := excelize.OpenReader(bytes.NewReader(w.Body.Bytes()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { book.Close() })
+		return book
+	}
+	book := export("product_lot_id=" + lot.ID)
+	if sheets := book.GetSheetList(); len(sheets) != 2 {
+		t.Fatal("expected one sheet per operation", sheets)
+	}
+	aRows, err := book.GetRows(a.OperationLabel)
+	if err != nil || len(aRows) != 6 || aRows[1][0] != "总计" {
+		t.Fatal("operation A rows", aRows, err)
+	}
+	checkCell := func(book *excelize.File, sheet, cell, want string) {
+		t.Helper()
+		if got, err := book.GetCellValue(sheet, cell); err != nil || got != want {
+			t.Fatalf("%s!%s: got %q, want %q (%v)", sheet, cell, got, want, err)
+		}
+	}
+	for row := 1; row < 6; row += 2 {
+		for col, want := range map[string]string{"J": "检验总数", "K": "合格品", "L": "不合格品", "M": "点伤", "N": "划伤"} {
+			checkCell(book, a.OperationLabel, fmt.Sprintf("%s%d", col, row), want)
+		}
+		if len(aRows[row-1]) != 12+len(formfields.DefectGroups) {
+			t.Fatalf("unexpected column count in header row %d: %v", row, aRows[row-1])
+		}
+	}
+	for cell, want := range map[string]string{"J2": "25", "K2": "15", "L2": "10", "M2": "9", "N2": "2"} {
+		checkCell(book, a.OperationLabel, cell, want)
+	}
+	for _, row := range []int{4, 6} {
+		batch := aRows[row-1][8]
+		want := map[string][2]string{"1": {"4", "0"}, "2": {"5", "2"}}[batch]
+		if want[0] == "" {
+			t.Fatalf("unexpected batch %q", batch)
+		}
+		checkCell(book, a.OperationLabel, fmt.Sprintf("M%d", row), want[0])
+		checkCell(book, a.OperationLabel, fmt.Sprintf("N%d", row), want[1])
+	}
+	for _, row := range []int{1, 2, 3, 4, 5, 6} {
+		totalStyle, err := book.GetCellStyle(a.OperationLabel, fmt.Sprintf("J%d", row))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defectStyle, err := book.GetCellStyle(a.OperationLabel, fmt.Sprintf("N%d", row))
+		if err != nil || totalStyle == 0 || defectStyle != totalStyle {
+			t.Fatalf("inconsistent quantity styles in row %d: %d and %d (%v)", row, totalStyle, defectStyle, err)
+		}
+	}
+	bRows, err := book.GetRows(b.OperationLabel)
+	if err != nil || len(bRows) != 4 || bRows[1][0] != "总计" || bRows[3][0] != lot.SharedFormNo {
+		t.Fatal("operation B rows", bRows, err)
+	}
+	checkCell(book, b.OperationLabel, "J2", "9")
+	checkCell(book, b.OperationLabel, "M2", "")
+	checkCell(book, b.OperationLabel, "M4", "")
+	paged := export("operation_id=" + a.OperationID + "&page=2&page_size=1")
+	rows, err := paged.GetRows(a.OperationLabel)
+	var page ledger.ListResult
+	decode(t, f.call("GET", "/submissions?operation_id="+a.OperationID+"&page=2&page_size=1", "", 200).Data, &page)
+	if err != nil || len(rows) != 4 || len(page.Items) != 1 || rows[3][8] != *page.Items[0].Submission.BatchNo {
+		t.Fatal("export and list pagination differ", rows, err)
+	}
+}
 
 type apiFixture struct {
 	t                    *testing.T

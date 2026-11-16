@@ -58,6 +58,7 @@ type Content struct {
 	InspectedDate        *string          `json:"paper_inspected_date"`
 	InspectedAt          *string          `json:"paper_inspected_at"`
 	MachineNo            *string          `json:"machine_no"`
+	Shift                *string          `json:"shift"`
 	SampleRaw            *string          `json:"sample_raw"`
 	SampleProject        *string          `json:"sample_project"`
 	SampleModel          *string          `json:"sample_model"`

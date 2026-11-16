@@ -71,7 +71,12 @@ func Catalog() FieldCatalog {
 		add("derived."+f.path, f.kind, f.nullable, true)
 	}
 
+	c.Fields = append(c.Fields, ShiftField(len(c.Fields)+1))
 	return c
+}
+
+func ShiftField(order int) Field {
+	return Field{Path: "shift", Label: "班次", Type: "string", Nullable: true, Order: order}
 }
 func Layout() []string {
 	out := []string{}

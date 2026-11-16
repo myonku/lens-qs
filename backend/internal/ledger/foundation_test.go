@@ -57,7 +57,7 @@ func newFixture(t *testing.T) *fixture {
 func (f *fixture) run(actor string, fn func(*Repository) (Mutation, error)) Mutation {
 	f.t.Helper()
 	f.n++
-	m, _, e := Write(context.Background(), f.db, Request{ActorID: actor, Key: fmt.Sprint(f.n), Method: "POST", Path: "internal", Raw: []byte(fmt.Sprint(f.n))}, nil, fn)
+	m, _, e := Write(context.Background(), f.db, Request{ActorID: actor, Key: fmt.Sprint(f.n), Method: "POST", Path: "internal", Raw: fmt.Append(nil, f.n)}, nil, fn)
 	if e != nil {
 		f.t.Fatal(e)
 	}

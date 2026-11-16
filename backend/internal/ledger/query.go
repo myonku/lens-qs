@@ -317,6 +317,8 @@ type ListResult struct {
 	Unknown int      `json:"unknown_day_count"`
 }
 
+const submissionPageOrder = ` ORDER BY s.created_at DESC,s.id DESC LIMIT ? OFFSET ?`
+
 func list(ctx context.Context, q store.Reader, f Filter, at time.Time) (ListResult, error) {
 	out := ListResult{Page: f.Page, Size: f.Size}
 	where, args := f.where(false)
@@ -329,7 +331,7 @@ func list(ctx context.Context, q store.Reader, f Filter, at time.Time) (ListResu
 	}
 	var subs []Submission
 	args = append(args, f.Size, (f.Page-1)*f.Size)
-	if e := q.SelectContext(ctx, &subs, q.Rebind(`SELECT s.*`+joined+where+` ORDER BY s.created_at DESC,s.id DESC LIMIT ? OFFSET ?`), args...); e != nil {
+	if e := q.SelectContext(ctx, &subs, q.Rebind(`SELECT s.*`+joined+where+submissionPageOrder), args...); e != nil {
 		return out, e
 	}
 	var e error
