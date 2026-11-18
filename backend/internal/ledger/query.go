@@ -317,7 +317,8 @@ type ListResult struct {
 	Unknown int      `json:"unknown_day_count"`
 }
 
-const submissionPageOrder = ` ORDER BY s.created_at DESC,s.id DESC LIMIT ? OFFSET ?`
+const submissionOrder = ` ORDER BY s.created_at DESC,s.id DESC`
+const submissionPageOrder = submissionOrder + ` LIMIT ? OFFSET ?`
 
 func list(ctx context.Context, q store.Reader, f Filter, at time.Time) (ListResult, error) {
 	out := ListResult{Page: f.Page, Size: f.Size}

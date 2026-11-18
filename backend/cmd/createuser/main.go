@@ -26,7 +26,8 @@ func main() {
 	department := flag.String("department", "", "所属部门文字")
 	accountType := flag.String("account-type", "", "NORMAL 或 SAMPLING；创建默认 NORMAL，更新省略则保持")
 	isAdmin := flag.Bool("admin", false, "是否管理员")
-	update := flag.Bool("update", false, "已存在时更新（改密码 / 改管理员标记）")
+	isReadOnly := flag.Bool("read-only", false, "是否限制填报；创建默认 false，更新省略则保持")
+	update := flag.Bool("update", false, "已存在时更新账号资料、密码和权限")
 	fromEnv := flag.Bool("from-env", false, "按 BOOTSTRAP_ADMIN_* 初始化或同步管理员资料；已有登录名/密码保持")
 	flag.Parse()
 	if *fromEnv && flag.NFlag() != 1 {
@@ -74,17 +75,32 @@ func main() {
 		if !*update {
 			log.Fatalf("[fatal] 用户已存在: %s（如需更新请加 -update）", *username)
 		}
+		var readOnlyUpdate *bool
+		var adminSpecified bool
+		flag.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "admin":
+				adminSpecified = true
+			case "read-only":
+				readOnlyUpdate = isReadOnly
+			}
+		})
+		adminUpdate := isAdmin
+		if readOnlyUpdate != nil && !adminSpecified {
+			adminUpdate = nil
+		}
 		u, err := st.Update(ctx, existing.ID, users.UpdateInput{AccountType: opt(*accountType),
 			DisplayName: opt(*name),
 			EmployeeNo:  httpx.Optional[string]{Set: *empNo != "", Value: opt(*empNo)},
 			Department:  httpx.Optional[string]{Set: *department != "", Value: opt(*department)},
-			IsAdmin:     isAdmin,
+			IsAdmin:     adminUpdate,
+			IsReadOnly:  readOnlyUpdate,
 			Password:    password,
 		})
 		if err != nil {
 			log.Fatalf("[fatal] 更新用户失败: %v", err)
 		}
-		log.Printf("[info] 已更新用户: %s (id=%s, admin=%v)", u.Username, u.ID, u.IsAdmin)
+		log.Printf("[info] 已更新用户: %s (id=%s, admin=%v, read-only=%v)", u.Username, u.ID, u.IsAdmin, u.IsReadOnly)
 		return
 	}
 
@@ -95,12 +111,13 @@ func main() {
 		EmployeeNo:    opt(*empNo),
 		Department:    opt(*department),
 		IsAdmin:       *isAdmin,
+		IsReadOnly:    *isReadOnly,
 		MustChangePwd: false,
 	})
 	if err != nil {
 		log.Fatalf("[fatal] 创建用户失败: %v", err)
 	}
-	log.Printf("[info] 已创建用户: %s (id=%s, admin=%v)", u.Username, u.ID, u.IsAdmin)
+	log.Printf("[info] 已创建用户: %s (id=%s, admin=%v, read-only=%v)", u.Username, u.ID, u.IsAdmin, u.IsReadOnly)
 }
 
 func opt(s string) *string {

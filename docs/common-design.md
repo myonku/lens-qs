@@ -24,9 +24,11 @@
 
 ### 2.1 用户数据
 
-用户保留稳定 ID、唯一登录名、显示名、可空工号、可空部门、管理员标记、账户类型、启停状态、密码哈希及系统时间。登录名日常不可修改；停用保留历史，不提供删除用户以抹掉业务证据的入口。
+用户保留稳定 ID、唯一登录名、显示名、可空工号、可空部门、管理员标记、填报只读标记、账户类型、启停状态、密码哈希及系统时间。登录名日常不可修改；停用保留历史，不提供删除用户以抹掉业务证据的入口。
 
 管理员标记用于账户管理，并允许跨工序填报。账户类型决定正常检验或抽检的写入范围，适用于所有账户。普通账户的工序分配存于 user_operations 关联表，以用户 ID 和工序字典项 ID 为联合主键。工序来自本地工序表同步的 inspection_operation 字典，写事务只认可启用项。用户接口使用 operation_ids 整体替换分配，旧 operation_id 作为兼容字段。权限判断集中在可替换服务中，不建立多角色/权限点系统。业务证据记录操作者 ID 和当时显示名快照，后续改名或停用不改历史。
+
+`is_read_only` 默认 `false`。启用后，台账写事务在幂等回放和业务授权前拒绝写入，含管理员和已分配工序的账户。只读账户仍可查询及导出，管理员仍可管理账户。
 
 ### 2.2 密码与会话机制
 
@@ -41,7 +43,7 @@
 | COOKIE_NAME | sid | 会话 Cookie 名称 |
 | COOKIE_SECURE | 本地 HTTP 可关闭；HTTPS 必须开启 | 不将开发默认视为生产配置 |
 
-同时支持 HttpOnly Cookie 与 Bearer token。令牌并存和密码输入策略的精确协议在 API 中定义。退出撤销当前会话；本人改密、管理员重置密码、停用账户撤销该用户全部会话。账户类型、管理员标记或工序分配更新会撤销该用户会话，并清除此用户业务幂等结果，不能靠旧响应绕过新权限。每次请求检查会话和当前账户状态，业务写事务内再次校验。
+同时支持 HttpOnly Cookie 与 Bearer token。令牌并存和密码输入策略的精确协议在 API 中定义。退出撤销当前会话；本人改密、管理员重置密码、停用账户撤销该用户全部会话。账户类型、管理员标记、只读标记或工序分配更新会撤销该用户会话，并清除此用户业务幂等结果。每次请求检查会话和当前账户状态，业务写事务内再次校验。
 
 管理员引导仅在用户库为空时执行。重启、种子初始化或迁移不得覆盖已有密码。不得在仓库、示例、镜像或日志中留下可用的默认生产凭据。
 
@@ -130,7 +132,7 @@ CORS 只允许配置的来源；携带凭据不能使用通配来源。允许 Au
 
 | 表 | 必要列 | 唯一性/索引/约束 |
 |---|---|---|
-| users | id,username,display_name,employee_no,department,password_hash,is_admin,account_type,status,failed_attempts,locked_until,last_login_at,created_at,updated_at | username唯一；非空employee_no唯一；account_type/status枚举；历史引用不级联删除 |
+| users | id,username,display_name,employee_no,department,password_hash,is_admin,is_read_only,account_type,status,failed_attempts,locked_until,last_login_at,created_at,updated_at | username唯一；非空employee_no唯一；is_read_only 默认 0；account_type/status枚举；历史引用不级联删除 |
 | sessions | id,user_id,token_hash,created_at,last_seen_at,expires_at,revoked_at,ip,user_agent | token_hash唯一；user_id+revoked_at索引；用户FK；仅令牌哈希落库 |
 | dict_items | id,category,code,label,sort_no,active,meta_json,created_at,updated_at | category+code唯一；category+active+sort_no索引；meta为合法JSON对象/null |
 | measurement_units | id,code,name | 固定PIECE/片，应用只读；不存部门或组织 |

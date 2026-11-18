@@ -26,7 +26,7 @@ JSON 使用 UTF-8、snake_case。请求 `Content-Type: application/json`。成�
 | 201  | ok                      | 新建生产批、组、单据、用户，批量新建                              |
 | 400  | bad_request             | 非法 JSON/类型、未知字段、未知/重复查询参数、缺控制字段、非法分页 |
 | 401  | unauthorized            | 未登录、会话过期/撤销、停用账户、登录失败                         |
-| 403  | forbidden               | 非管理员管理账户、跨检验类型写入                                  |
+| 403  | forbidden               | 非管理员管理账户、只读账户填报、工序或检验类型越权写入            |
 | 404  | not_found               | 资源不存在、版本不属于指定单据、未定义路径                        |
 | 409  | conflict                | 版本、身份、占用、状态或幂等冲突                                  |
 | 422  | validation_failed       | 非负整数、规范日期、计量单位、抽检 LOSS 等值域/业务约束不满足     |
@@ -51,7 +51,7 @@ Cookie 默认 sid、HttpOnly、Path=/、SameSite=Lax，HTTPS 使用 Secure；也
 
 指纹绑定方法、实际路径、原始 UTF-8 正文和当前账户类型。同键同指纹回放首次成功 HTTP/正文并返回 `X-Idempotent-Replay: true`；同键不同请求409 idempotency_key_reused。并发原键等待后回放或返回409 request_in_progress；503/断线可原键原文重试。非2xx不缓存成功结果，修改请求内容使用新键。
 
-回放前重新认证并核对当前账户权限；回放成功结果先于 expected_version 检查。类型变更撤销会话、清幂等结果，不能用旧响应越权。幂等 TTL 到期后按新请求校验，仍须业务防重，不能把 TTL 当永久防重。
+回放前重新认证并在写事务内检查当前账户的只读标记。回放成功结果先于 expected_version 检查。只读标记、管理员标记、工序分配或账户类型变更会撤销会话并清除幂等结果。幂等 TTL 到期后按新请求校验，仍须业务防重，不能把 TTL 当永久防重。
 
 修改已有组/单必须传正文 expected_version（正整数），不匹配409 version_conflict。version 是对象令牌，保存和取消都会推进；revision_no 只在内容保存时推进。单据从1开始，新建即内容版本1，没有发布步骤。
 
@@ -98,13 +98,13 @@ quantity 最大9007199254740991，单值和聚合必须精确；聚合超出该�
 
 | 名称           | 字段                                                                                                                                                                             |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| User           | id,username,display_name,employee_no,department,operation_id,operation_ids,is_admin,account_type,status,created_at,updated_at                                                     |
+| User           | id,username,display_name,employee_no,department,operation_id,operation_ids,is_admin,is_read_only,account_type,status,created_at,updated_at                                          |
 | ProductLot     | id,shared_form_no,sample_identity,sample_identity_key,sample_raw,sample_project,sample_model,sample_spec,sample_size,sample_side,version,created_by,created_at                   |
 | OperationGroup | id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,batch_mode,version,created_by,created_at                          |
 | Submission     | id,operation_group_id,batch_no,scope,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at,cancelled_by,cancelled_at,cancel_reason |
 | Revision       | id,submission_id,revision_no,base_revision_id,template_version,content_schema_version,content,saved_by,saved_actor_name,saved_at,reason                                          |
 
-User 返回兼容字段 `operation_id` 及可访问工序列表 `operation_ids`。普通账户按 `operation_ids` 隔离；管理员默认可访问全部启用工序。登录、`/auth/me` 和用户管理接口均返回该列表。employee_no/department 可空；account_type=NORMAL/SAMPLING，status=active/disabled。密码、密码哈希、token 哈希不返回。department 是用户部门，不能放“片”的计量单位ID。
+User 返回兼容字段 `operation_id`、已分配工序列表 `operation_ids` 和布尔字段 `is_read_only`。登录、`/auth/me` 和用户管理接口均返回这些字段。`is_read_only` 为 `false` 时，普通账户按 `operation_ids` 获得填报权限，管理员可跨工序填报。employee_no/department 可空；account_type=NORMAL/SAMPLING，status=active/disabled。密码、密码哈希、token 哈希不返回。department 是用户部门，不能放“片”的计量单位ID。
 
 Submission.state=ACTIVE/CANCELLED；operation_group_id 可空；取消元信息可空；没有 draft/current 两套内容。Revision 在创建时生效且不可原地修改，base_revision_id 首版null。未归组版使用通用 template_version；绑定保存后采用目标组模板，旧版解释不变。
 
@@ -315,13 +315,13 @@ issues元素为 `{code,severity,path,message}`，severity固定warning。资料�
 
 ### 3.1 POST /auth/login
 
-正文username/password为非空string。200 data为 `{token,expires_at,user,is_admin,account_type,submission_inspection_kind}`，同时设置会话Cookie。后两个类型值相同，填报端固定使用submission_inspection_kind，不提供切换填报类型控件。
+正文username/password为非空string。200 data为 `{token,expires_at,user,is_admin,is_read_only,account_type,submission_inspection_kind}`，同时设置会话Cookie。两个类型值相同，填报端固定使用 `submission_inspection_kind`，并在 `is_read_only=true` 时隐藏或禁用填报操作。
 
 密码不trim；错误凭据、停用或锁定均401，message不泄露账户是否存在。默认5次失败锁10分钟，会话12h绝对/2h空闲。密码强度作为账户创建/改密校验，技术默认8–128字符，已有哈希验证不能因新建策略改变而拒绝旧密码登录。不设置发布或首次改密业务关卡。
 
 ### 3.2 GET /auth/me、POST /auth/logout、POST /auth/change-password
 
-me无参数，200 data为 `{user,is_admin,account_type,submission_inspection_kind}`。logout无正文，200 `{logged_out:true}`，撤销当前会话并清Cookie。
+me无参数，200 data为 `{user,is_admin,is_read_only,account_type,submission_inspection_kind}`。logout无正文，200 `{logged_out:true}`，撤销当前会话并清Cookie。
 
 change-password正文 `{old_password,new_password}`，均非空；旧密码错401，新密码不符合长度422。成功200 `{changed:true}`，撤销本人全部会话并清Cookie，重新登录。该接口不能修改管理员标记或账户类型。
 
@@ -332,12 +332,14 @@ change-password正文 `{old_password,new_password}`，均非空；旧密码错40
 | 方法/路径         | 请求                                                                                                                   | 成功data |
 | ----------------- | ---------------------------------------------------------------------------------------------------------------------- | -------- |
 | GET /users        | page,page_size,keyword；keyword匹配登录名/显示名/工号                                                                  | 分页User |
-| POST /users       | username,password必填；display_name默认空串，employee_no/department默认null，is_admin默认false，account_type默认NORMAL，operation_ids默认空列表 | 201 User |
-| PATCH /users/{id} | display_name,employee_no,department,operation_ids,is_admin,account_type,status,password；至少一项                        | 200 User |
+| POST /users       | username,password必填；display_name默认空串，employee_no/department默认null，is_admin和is_read_only默认false，account_type默认NORMAL，operation_ids默认空列表 | 201 User |
+| PATCH /users/{id} | display_name,employee_no,department,operation_ids,is_admin,is_read_only,account_type,status,password；至少一项           | 200 User |
 
 POST 和 PATCH 接受 `operation_ids`。列表中的每个值必须是已启用的 `inspection_operation` 字典项 ID，非法值返回 422（`details.reason=invalid_operation`）。创建省略时默认为空列表；PATCH 省略时保留，传 null 或空列表整体清空。提交工序列表更新会撤销目标账户的会话并清除其填报幂等缓存。旧 `operation_id` 仍接受并映射为单元素列表。
 
 username非空trim后唯一，不能PATCH改名；employee_no非空值唯一，空白归null。department为组织文字。PATCH不传保持；employee_no/department可null清空；display_name可空串但不接受null；is_admin/account_type/status/password不接受null；password是重置操作，不返回。status仅active/disabled；非法枚举422。
+
+`is_read_only` 接受 JSON 布尔值。传 `null` 返回 400，PATCH 省略时保留原值。只读标记实际变化时，同一事务内撤销目标账户的会话并清除其填报幂等缓存。只读管理员仍有账户管理权限，包括更新只读标记。
 
 重复登录名/工号409 user_exists；无效密码422；不存在404。不能停用自己或取消自己的管理员标记，409 self_admin_change_forbidden；不能让系统失去最后一个启用管理员。账户类型变化允许但当前会话将失效，不隐式修改旧单据类型。
 
@@ -409,7 +411,9 @@ shared_form_no/sample_identity必须非空白；其余可空，省略null。仅�
 
 ### 6.2 GET/POST /product-lots//operation-groups
 
-普通账户只能创建和管理所属工序的工序组，也只能在所属工序下新建（含批量）、绑定、更正或取消单据。未归组时，普通账户须已分配启用工序，且只能操作自己创建的记录。工序校验失败返回 403（`details.reason=operation_forbidden`）。管理员可操作所有工序，仍须满足 `account_type` 对应的 NORMAL 或 SAMPLING 检验类型。列表和详情可供已登录账户查询。
+`is_read_only=true` 时，生产批、工序组和检验单的写请求统一返回 403（`details.reason=read_only`）。该限制优先于工序分配和管理员填报权限，覆盖批量新建、归组、更正、取消及结束或重新开放填报。所有登录用户均可查询和导出。
+
+具备填报权限的普通账户只能创建和管理所属工序的工序组，也只能在所属工序下新建（含批量）、绑定、更正或取消单据。未归组时，普通账户须已分配启用工序，且只能操作自己创建的记录。工序校验失败返回 403（`details.reason=operation_forbidden`）。具备填报权限的管理员可操作所有工序，仍须满足 `account_type` 对应的 NORMAL 或 SAMPLING 检验类型。
 
 GET可选inspection_kind=NORMAL/SAMPLING/ALL，默认ALL；返回items/total，每项含group及progress。progress为registered_count、active_count、cancelled_count、incomplete_count，统计本组全部单据当前状态；registered含取消，incomplete只计ACTIVE缺项单。没有发布数、草稿数或生产完成数。
 
@@ -514,9 +518,11 @@ data除分页字段外含unknown_day_count，指满足其他非时间条件但�
 
 ### 7.7 GET /submissions/export
 
-请求参数、筛选、排序与分页均同 `GET /submissions`。200 直接返回 XLSX 附件 `submissions.xlsx`，包含对应页的数据。
+筛选、排序及分页参数同 `GET /submissions`。省略 `all` 或传 `all=false` 时导出指定页。传 `all=true` 时保留筛选和排序，忽略 `page` 和 `page_size`，导出全部匹配单据。`-all` 是同义参数，不能与 `all` 同时传入。只传参数名（如 `?-all`）等同于 `true`。200 直接返回 XLSX 附件 `submissions.xlsx`。
 
-按工序分工作表，未归组记录单独放在“未归组”。每个工作表前两行为整表总计，之后每条单据按检验批次占两行（表头和数据）。总计和批次汇总均包含检验总数、合格品、不合格品及各不良项目，每个不良项目一列，合计凹面、凸面和双面已录入的数量。检验总数、合格品、不合格品取表头计数，缺失时留空。不良项目未录入任何数量时留空，明确录入的零显示为 0。批次汇总同时包含表单号、样品信息和可空的检验批次。无匹配数据时返回“无匹配数据”工作表。
+按工序分工作表，未归组记录单独放在“未归组”。每个工作表第 1–2 行为汇总表头和总计，第 3 行留空，第 4 行为明细表头，第 5 行起每条匹配单据占一行。表头依次为表单号、样品型号、检验批次、检验时间、检验总数、合格品、不合格品和各不良项目。表头和数据行分别使用深绿和浅绿底色，内容居中。无匹配数据时返回“无匹配数据”工作表。
+
+样品型号取生产批的完整样品型号，缺失时取单据的样品原文。检验时间按单据录入精度显示，日期为 `YYYY-MM-DD`，时点为 UTC 秒精度，未录入时留空，总计行填 `-`。检验总数、合格品、不合格品取单据表头计数，缺失时留空。每个不良项目合计凹面、凸面和双面已录入的数量，未录入时留空，明确录入的零显示为 0。总计和明细使用同一批导出数据。
 
 ### 7.8 历史与差异
 

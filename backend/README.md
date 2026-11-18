@@ -1,10 +1,10 @@
 # 后端工程：本机开发与联调
 
-当前后端数据库结构版本为 0010，默认在 Windows 本机运行，日常使用 SQLite，仅作开发测试。业务依据为[需求](../docs/requirements.md)、[设计](../docs/design.md)、[公共设计](../docs/common-design.md)、[字段](../docs/fields.md)与[API](../docs/api.md)。重建和本机装配已经完成，历史节点及验证证据入口见[项目历史](../docs/history.md)。真实域内前端联调及正式部署参数留待后续确定。
+当前后端数据库结构版本为 0011，默认在 Windows 本机运行，日常使用 SQLite，仅作开发测试。业务依据为[需求](../docs/requirements.md)、[设计](../docs/design.md)、[公共设计](../docs/common-design.md)、[字段](../docs/fields.md)与[API](../docs/api.md)。重建和本机装配已经完成，历史节点及验证证据入口见[项目历史](../docs/history.md)。真实域内前端联调及正式部署参数留待后续确定。
 
 ## 接口范围
 
-公开 `/`、`/healthz`、`POST /api/v2/auth/login`；其余接口均位于 `/api/v2` 且要求登录。用户管理仅管理员可用；管理员写台账也受自身 NORMAL/SAMPLING 类型限制。
+公开 `/`、`/healthz`、`POST /api/v2/auth/login`。其余接口均位于 `/api/v2` 且要求登录。用户管理仅管理员可用。所有账户写台账都须满足只读标记和 NORMAL/SAMPLING 类型约束。
 
 已接回生产批/工序组、单据新建/PATCH/绑定/取消/批量新建、详情/列表/内容历史/diff、统计维度/计数/缺陷/数量变化/两种工作量、生产批历史报告、工序范围报告及审计查询。共享能力包含认证/用户、字典、只读单位、字段/模板、图号分页/原子导入、样品 parse/confirm/只读 cache。端点、默认筛选、状态码及响应结构以 API 契约为准。
 
@@ -12,7 +12,7 @@
 
 ## 本机启动与前端联调
 
-日常在 `backend` 目录运行，本机 `.env` 配置 `APP_ENV=dev`、`APP_ADDR=:8080`、`DB_DRIVER=sqlite`、`DB_DSN=./data/lens.db`。已有 0008 或 0009 本机库须按下文显式升级至 0010，使用原有账户密码登录。
+日常在 `backend` 目录运行，本机 `.env` 配置 `APP_ENV=dev`、`APP_ADDR=:8080`、`DB_DRIVER=sqlite`、`DB_DSN=./data/lens.db`。已有 0007 至 0010 本机库须按下文显式升级至 0011，使用原有账户密码登录。
 
 ```powershell
 cd D:\Pr\lens-qs\backend
@@ -71,6 +71,8 @@ go run ./cmd/createuser -from-env
 
 原 `-username/-password/-admin` 显式创建路径继续保留；已有账户显式改密仍需 `-update`，其权限/密码变更不属于配置同步规则。
 
+显式创建用户时可加 `-read-only` 限制填报。使用 `-update` 时，省略 `-read-only` 会保留原值，传 `-read-only=false` 可解除限制。更新只读标记时，只有同时传入 `-admin` 或 `-admin=false` 才会更新管理员标记。
+
 初始化只接受空库或已匹配的当前结构；seed 只补缺项，不覆盖人工标签、别名、排序、停用状态、图号或已有账号密码。API 没有首次改密业务关卡。密码创建/重置为 8–128 字符，旧 PHC 哈希仍按原参数验证。
 
 Cookie 写请求必须有配置允许的 Origin。CORS_ORIGINS 使用明确来源，不接受通配符；命令行可使用 Bearer。Cookie/Bearer 不同返回 400。请求体最多 4 MiB，HTTP 正文读取最长 15 秒、响应写入最长 30 秒；重复键、未知字段/参数、重复参数和多个 JSON 值拒绝。写事务最长 10 秒，数据库锁等待最多 5 秒，迁移最长 30 秒。
@@ -83,7 +85,7 @@ go run ./cmd/migrate -status
 
 输出驱动、无凭据目标位置、迁移、表名、数量、配置冲突、数据摘要与目标指纹，不输出密码哈希或 DSN。SQLite 状态连接使用 mode=ro，不创建缺失数据库或改变源库 journal 模式。
 
-已知完整 `0006` 使用显式测试数据重建；已知 `0007`、`0008` 或 `0009` 使用非破坏性升级，最终均为 `0010`。早期版本、未知/缺损结构、迁移名称冲突、部门悬空引用、冲突工序配置和非法人工元数据拒绝。`0001～0007` 原文件不改写；首次引入旧迁移摘要的 provenance 明确为名称/结构基线，不宣称过去验证过文件哈希。0006 重建中的结构转换、账号/配置保全及维护回执同事务提交。
+已知完整 `0006` 使用显式测试数据重建，已知 `0007` 至 `0010` 使用非破坏性升级，最终均为 `0011`。早期版本、未知/缺损结构、迁移名称冲突、部门悬空引用、冲突工序配置和非法人工元数据拒绝。`0001～0007` 原文件不改写；首次引入旧迁移摘要的 provenance 明确为名称/结构基线，不宣称过去验证过文件哈希。0006 重建中的结构转换、账号/配置保全及维护回执同事务提交。
 
 SQLite 先停写，生成并重新打开一致备份，核对数据摘要：
 
@@ -92,7 +94,7 @@ New-Item -ItemType Directory -Force backups | Out-Null
 go run ./cmd/backup -out backups/before.db -receipt backups/verified.json
 # 使用 status 输出的当前指纹，不要复用其他目标的指纹。
 go run ./cmd/migrate -rebuild-test-data -target-fingerprint <fingerprint> -verified-backup backups/verified.json
-# 已知 0007、0008 或 0009 改用下列命令：
+# 已知 0007 至 0010 改用下列命令
 go run ./cmd/migrate -upgrade -target-fingerprint <fingerprint> -verified-backup backups/verified.json
 ```
 
@@ -106,6 +108,8 @@ PostgreSQL 使用匹配服务端版本的 `pg_dump --format=custom` 做一致备
 
 0009 新增用户所属工序 `operation_id`。0010 新增 `user_operations` 多对多关联表，并将已有单工序值迁移为关联记录；管理员可在用户管理接口通过 `operation_ids` 为普通账户分配多个已启用工序，管理员默认可访问全部工序。升级会清除普通账户已有的填报幂等缓存。
 
+0011 新增填报只读标记 `is_read_only`。现有账户默认 `false`，继续按原权限填报。
+
 重建/升级失败整体回滚；回退依赖停写时的完整备份及匹配的旧程序/配置，不提供有损 down 迁移。开发验证包含恢复后重开服务并复验历史报告。新版本产生真实资料后，不得用切换前备份直接覆盖。
 
 ## 当前结构的测试数据重置
@@ -115,7 +119,7 @@ go run ./cmd/reset-testdata  # 只读预览
 go run ./cmd/reset-testdata -confirm-test-data -target-fingerprint <preview-fingerprint>
 ```
 
-必须先停写和备份。仅接受匹配的 `0010`，清检验业务/领域事件、会话、领域幂等及自动缓存，保留账号、目录、模板、人工确认和共享审计。不会清除人工缓存或改密码。
+必须先停写和备份。仅接受匹配的 `0011`，清检验业务/领域事件、会话、领域幂等及自动缓存，保留账号、目录、模板、人工确认和共享审计。不会清除人工缓存或改密码。
 
 ## 核心实现边界
 

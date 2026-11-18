@@ -4,7 +4,7 @@ import "testing"
 
 func TestG2SharedNullAndLogoutContracts(t *testing.T) {
 	f := newAPI(t)
-	for _, field := range []string{"display_name", "is_admin"} {
+	for _, field := range []string{"display_name", "is_admin", "is_read_only"} {
 		f.call("POST", "/users", `{"username":"bad","password":"good-password","`+field+`":null}`, 400)
 	}
 	f.call("POST", "/users", `{"username":"nullable","password":"good-password","employee_no":null,"department":null}`, 201)

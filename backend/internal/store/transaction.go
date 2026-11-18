@@ -21,6 +21,7 @@ type Actor struct {
 	Kind         string   `db:"account_type"`
 	Status       string   `db:"status"`
 	Admin        bool     `db:"is_admin"`
+	ReadOnly     bool     `db:"is_read_only"`
 }
 type actorKey struct{}
 
@@ -59,7 +60,7 @@ func BeginWrite(ctx context.Context, db *sqlx.DB, actor string, domain bool, clo
 		actor, _ = ctx.Value(actorKey{}).(string)
 	}
 	if actor != "" {
-		if e = tx.GetContext(ctx, &w.Actor, tx.Rebind(`SELECT id,display_name,account_type,status,is_admin FROM users WHERE id=?`), actor); e != nil {
+		if e = tx.GetContext(ctx, &w.Actor, tx.Rebind(`SELECT id,display_name,account_type,status,is_admin,is_read_only FROM users WHERE id=?`), actor); e != nil {
 			return fail(httpx.Unauthorized(""))
 		}
 		if e = tx.SelectContext(ctx, &w.Actor.OperationIDs, tx.Rebind(`SELECT u.operation_id FROM user_operations u JOIN dict_items d ON d.id=u.operation_id WHERE u.user_id=? AND d.category='inspection_operation' AND d.active=1`), actor); e != nil {

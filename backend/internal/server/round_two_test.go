@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -30,8 +31,8 @@ func TestSubmissionExportAndShift(t *testing.T) {
 	lot := f.lot()
 	a := f.group(lot.ID, f.op("A"), f.token)
 	b := f.group(lot.ID, f.op("B"), f.token)
-	saved := f.save(a.ID, "1", `{"shift":"  夜班 / 特别  ","counts":{"total_qty":10,"qualified_qty":7,"defect_qty":3},"lines":[{"seq":1,"defects":{"prick":{"concave":2,"convex":1},"scratch":{"convex":0}}},{"seq":2,"defects":{"prick":{"both":1}}}]}`)
-	f.save(a.ID, "2", `{"counts":{"total_qty":15,"qualified_qty":8,"defect_qty":7},"lines":[{"seq":1,"defects":{"prick":{"convex":5},"scratch":{"both":2}}}]}`)
+	saved := f.save(a.ID, "1", `{"shift":"  夜班 / 特别  ","paper_inspected_date":"2026-11-05","counts":{"total_qty":10,"qualified_qty":7,"defect_qty":3},"lines":[{"seq":1,"defects":{"prick":{"concave":2,"convex":1},"scratch":{"convex":0}}},{"seq":2,"defects":{"prick":{"both":1}}}]}`)
+	f.save(a.ID, "2", `{"paper_inspected_at":"2026-11-06T09:30:00+08:00","counts":{"total_qty":15,"qualified_qty":8,"defect_qty":7},"lines":[{"seq":1,"defects":{"prick":{"convex":5},"scratch":{"both":2}}}]}`)
 	f.save(b.ID, "1", `{"counts":{"total_qty":9}}`)
 	var current ledger.Detail
 	decode(t, f.call("GET", "/submissions/"+saved.Submission.ID, "", 200).Data, &current)
@@ -61,7 +62,7 @@ func TestSubmissionExportAndShift(t *testing.T) {
 		t.Fatal("expected one sheet per operation", sheets)
 	}
 	aRows, err := book.GetRows(a.OperationLabel)
-	if err != nil || len(aRows) != 6 || aRows[1][0] != "总计" {
+	if err != nil || len(aRows) != 6 || len(aRows[2]) != 0 {
 		t.Fatal("operation A rows", aRows, err)
 	}
 	checkCell := func(book *excelize.File, sheet, cell, want string) {
@@ -70,50 +71,86 @@ func TestSubmissionExportAndShift(t *testing.T) {
 			t.Fatalf("%s!%s: got %q, want %q (%v)", sheet, cell, got, want, err)
 		}
 	}
-	for row := 1; row < 6; row += 2 {
-		for col, want := range map[string]string{"J": "检验总数", "K": "合格品", "L": "不合格品", "M": "点伤", "N": "划伤"} {
-			checkCell(book, a.OperationLabel, fmt.Sprintf("%s%d", col, row), want)
-		}
-		if len(aRows[row-1]) != 12+len(formfields.DefectGroups) {
-			t.Fatalf("unexpected column count in header row %d: %v", row, aRows[row-1])
+	wantHeaders := []string{"表单号", "样品型号", "检验批次", "检验时间", "检验总数", "合格品", "不合格品"}
+	for _, defect := range formfields.DefectGroups {
+		wantHeaders = append(wantHeaders, defect.Label)
+	}
+	for _, row := range []int{1, 4} {
+		if !slices.Equal(aRows[row-1], wantHeaders) {
+			t.Fatalf("unexpected header row %d: %v", row, aRows[row-1])
 		}
 	}
-	for cell, want := range map[string]string{"J2": "25", "K2": "15", "L2": "10", "M2": "9", "N2": "2"} {
+	for cell, want := range map[string]string{"A2": "总计", "B2": "-", "C2": "-", "D2": "-", "E2": "25", "F2": "15", "G2": "10", "H2": "9", "I2": "2"} {
 		checkCell(book, a.OperationLabel, cell, want)
 	}
-	for _, row := range []int{4, 6} {
-		batch := aRows[row-1][8]
+	for _, row := range []int{5, 6} {
+		checkCell(book, a.OperationLabel, fmt.Sprintf("A%d", row), lot.SharedFormNo)
+		checkCell(book, a.OperationLabel, fmt.Sprintf("B%d", row), lot.SampleIdentity)
+		batch := aRows[row-1][2]
 		want := map[string][2]string{"1": {"4", "0"}, "2": {"5", "2"}}[batch]
 		if want[0] == "" {
 			t.Fatalf("unexpected batch %q", batch)
 		}
-		checkCell(book, a.OperationLabel, fmt.Sprintf("M%d", row), want[0])
-		checkCell(book, a.OperationLabel, fmt.Sprintf("N%d", row), want[1])
+		inspected := map[string]string{"1": "2026-11-05", "2": "2026-11-06T01:30:00Z"}[batch]
+		checkCell(book, a.OperationLabel, fmt.Sprintf("D%d", row), inspected)
+		checkCell(book, a.OperationLabel, fmt.Sprintf("H%d", row), want[0])
+		checkCell(book, a.OperationLabel, fmt.Sprintf("I%d", row), want[1])
 	}
-	for _, row := range []int{1, 2, 3, 4, 5, 6} {
-		totalStyle, err := book.GetCellStyle(a.OperationLabel, fmt.Sprintf("J%d", row))
+	for _, row := range []int{1, 2, 4, 5, 6} {
+		styleID, err := book.GetCellStyle(a.OperationLabel, fmt.Sprintf("A%d", row))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defectStyle, err := book.GetCellStyle(a.OperationLabel, fmt.Sprintf("N%d", row))
-		if err != nil || totalStyle == 0 || defectStyle != totalStyle {
-			t.Fatalf("inconsistent quantity styles in row %d: %d and %d (%v)", row, totalStyle, defectStyle, err)
+		style, err := book.GetStyle(styleID)
+		wantFill := "C9E4B4"
+		if row == 1 || row == 4 {
+			wantFill = "75BD42"
+		}
+		if err != nil || style.Alignment == nil || style.Alignment.Horizontal != "center" || style.Alignment.Vertical != "center" || !slices.Equal(style.Fill.Color, []string{wantFill}) {
+			t.Fatalf("unexpected alignment or fill in row %d: %+v (%v)", row, style, err)
+		}
+		for col := 2; col <= len(wantHeaders); col++ {
+			cell, err := excelize.CoordinatesToCellName(col, row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, err := book.GetCellStyle(a.OperationLabel, cell); err != nil || got != styleID {
+				t.Fatalf("inconsistent style at %s: %d, want %d (%v)", cell, got, styleID, err)
+			}
 		}
 	}
 	bRows, err := book.GetRows(b.OperationLabel)
-	if err != nil || len(bRows) != 4 || bRows[1][0] != "总计" || bRows[3][0] != lot.SharedFormNo {
+	if err != nil || len(bRows) != 5 || bRows[1][0] != "总计" || bRows[4][0] != lot.SharedFormNo {
 		t.Fatal("operation B rows", bRows, err)
 	}
-	checkCell(book, b.OperationLabel, "J2", "9")
-	checkCell(book, b.OperationLabel, "M2", "")
-	checkCell(book, b.OperationLabel, "M4", "")
-	paged := export("operation_id=" + a.OperationID + "&page=2&page_size=1")
-	rows, err := paged.GetRows(a.OperationLabel)
+	checkCell(book, b.OperationLabel, "E2", "9")
+	checkCell(book, b.OperationLabel, "H2", "")
+	checkCell(book, b.OperationLabel, "H5", "")
+	checkCell(book, b.OperationLabel, "F5", "")
+	checkCell(book, b.OperationLabel, "D5", "")
+	pagedQuery := "operation_id=" + a.OperationID + "&page=2&page_size=1"
 	var page ledger.ListResult
-	decode(t, f.call("GET", "/submissions?operation_id="+a.OperationID+"&page=2&page_size=1", "", 200).Data, &page)
-	if err != nil || len(rows) != 4 || len(page.Items) != 1 || rows[3][8] != *page.Items[0].Submission.BatchNo {
-		t.Fatal("export and list pagination differ", rows, err)
+	decode(t, f.call("GET", "/submissions?"+pagedQuery, "", 200).Data, &page)
+	for _, flag := range []string{"", "&all=false", "&-all=false"} {
+		paged := export(pagedQuery + flag)
+		rows, err := paged.GetRows(a.OperationLabel)
+		if err != nil || len(rows) != 5 || len(page.Items) != 1 || rows[4][2] != *page.Items[0].Submission.BatchNo {
+			t.Fatalf("export and list pagination differ for %q: %d rows (%v)", flag, len(rows), err)
+		}
 	}
+	for _, flag := range []string{"&all=true", "&-all=true", "&-all"} {
+		all := export(pagedQuery + flag)
+		if sheets := all.GetSheetList(); len(sheets) != 1 || sheets[0] != a.OperationLabel {
+			t.Fatal("all export did not keep the operation filter", sheets)
+		}
+		rows, err := all.GetRows(a.OperationLabel)
+		if err != nil || len(rows) != 6 || !slices.Equal(rows[4], aRows[4]) || !slices.Equal(rows[5], aRows[5]) {
+			t.Fatalf("all export did not preserve the full sorted details for %q: %d rows (%v)", flag, len(rows), err)
+		}
+		checkCell(all, a.OperationLabel, "E2", "25")
+	}
+	f.call("GET", "/submissions/export?all=invalid", "", 400)
+	f.call("GET", "/submissions/export?all=true&-all=false", "", 400)
 }
 
 type apiFixture struct {

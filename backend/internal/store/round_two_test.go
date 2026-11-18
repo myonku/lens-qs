@@ -6,6 +6,39 @@ import (
 	"testing"
 )
 
+func TestUpgradeFromTenKeepsExistingPermissions(t *testing.T) {
+	db, driver := FixtureDB(t, false)
+	ctx := context.Background()
+	if _, err := migrate(ctx, db, driver, 10, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO dict_items(id,category,code,label,created_at,updated_at) VALUES('op','inspection_operation','A','A','2026-11-05T00:00:00Z','2026-11-05T00:00:00Z')`,
+		`INSERT INTO users(id,username,password_hash,is_admin,operation_id,created_at,updated_at) VALUES('u','legacy','original-hash',1,'op','2026-11-05T00:00:00Z','2026-11-05T00:00:00Z')`,
+		`INSERT INTO user_operations(user_id,operation_id) VALUES('u','op')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inv, err := Inspect(ctx, db, driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Upgrade(ctx, db, driver, inv.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err = CheckReady(ctx, db, driver); err != nil {
+		t.Fatal(err)
+	}
+	var admin, readOnly int
+	var passwordHash, operationID string
+	err = db.QueryRow(`SELECT u.is_admin,u.is_read_only,u.password_hash,o.operation_id FROM users u JOIN user_operations o ON o.user_id=u.id WHERE u.id='u'`).Scan(&admin, &readOnly, &passwordHash, &operationID)
+	if err != nil || admin != 1 || readOnly != 0 || passwordHash != "original-hash" || operationID != "op" {
+		t.Fatalf("existing user changed after upgrade: %v", err)
+	}
+}
+
 func TestUpgradeFromNinePreservesAssignedOperation(t *testing.T) {
 	db, driver := FixtureDB(t, false)
 	ctx := context.Background()

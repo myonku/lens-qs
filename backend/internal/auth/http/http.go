@@ -67,7 +67,8 @@ func (h *Handler) login(c *gin.Context) {
 		"expires_at":   res.ExpiresAt,
 		"user":         res.User,
 		"account_type": res.User.AccountType, "submission_inspection_kind": res.User.AccountType,
-		"is_admin": res.User.IsAdmin,
+		"is_admin":     res.User.IsAdmin,
+		"is_read_only": res.User.IsReadOnly,
 	})
 }
 
@@ -96,7 +97,7 @@ func (h *Handler) me(c *gin.Context) {
 		httpx.Fail(c, httpx.NotFound("用户不存在"))
 		return
 	}
-	httpx.OK(c, gin.H{"user": u, "is_admin": u.IsAdmin, "account_type": u.AccountType, "submission_inspection_kind": u.AccountType})
+	httpx.OK(c, gin.H{"user": u, "is_admin": u.IsAdmin, "is_read_only": u.IsReadOnly, "account_type": u.AccountType, "submission_inspection_kind": u.AccountType})
 }
 
 type changePwdReq struct {
@@ -146,6 +147,7 @@ type createUserReq struct {
 	EmployeeNo   *string                `json:"employee_no"`
 	Department   *string                `json:"department"`
 	IsAdmin      httpx.Optional[bool]   `json:"is_admin"`
+	IsReadOnly   httpx.Optional[bool]   `json:"is_read_only"`
 }
 
 func (h *Handler) createUser(c *gin.Context) {
@@ -156,6 +158,10 @@ func (h *Handler) createUser(c *gin.Context) {
 	}
 	if req.DisplayName.Set && req.DisplayName.Value == nil || req.IsAdmin.Set && req.IsAdmin.Value == nil {
 		httpx.Fail(c, httpx.BadRequest("display_name/is_admin cannot be null"))
+		return
+	}
+	if req.IsReadOnly.Set && req.IsReadOnly.Value == nil {
+		httpx.Fail(c, httpx.BadRequest("is_read_only cannot be null"))
 		return
 	}
 	name := ""
@@ -194,6 +200,7 @@ func (h *Handler) createUser(c *gin.Context) {
 		EmployeeNo:    nullable(req.EmployeeNo),
 		Department:    nullable(req.Department),
 		IsAdmin:       admin,
+		IsReadOnly:    req.IsReadOnly.Value != nil && *req.IsReadOnly.Value,
 		MustChangePwd: false,
 	})
 	if err != nil {
@@ -211,6 +218,7 @@ type updateUserReq struct {
 	EmployeeNo   httpx.Optional[string]   `json:"employee_no"`
 	Department   httpx.Optional[string]   `json:"department"`
 	IsAdmin      httpx.Optional[bool]     `json:"is_admin"`
+	IsReadOnly   httpx.Optional[bool]     `json:"is_read_only"`
 	Status       httpx.Optional[string]   `json:"status"`
 	Password     httpx.Optional[string]   `json:"password"`
 }
@@ -221,7 +229,12 @@ func (h *Handler) updateUser(c *gin.Context) {
 		httpx.Fail(c, err)
 		return
 	}
-	if !req.OperationID.Set && !req.OperationIDs.Set && !req.AccountType.Set && !req.DisplayName.Set && !req.EmployeeNo.Set && !req.Department.Set && !req.IsAdmin.Set && !req.Status.Set && !req.Password.Set || req.AccountType.Set && req.AccountType.Value == nil || req.DisplayName.Set && req.DisplayName.Value == nil || req.IsAdmin.Set && req.IsAdmin.Value == nil || req.Status.Set && req.Status.Value == nil || req.Password.Set && req.Password.Value == nil {
+	if req.IsReadOnly.Set && req.IsReadOnly.Value == nil {
+		httpx.Fail(c, httpx.BadRequest("is_read_only cannot be null"))
+		return
+	}
+	if !req.OperationID.Set && !req.OperationIDs.Set && !req.AccountType.Set && !req.DisplayName.Set && !req.EmployeeNo.Set && !req.Department.Set && !req.IsAdmin.Set && !req.IsReadOnly.Set && !req.Status.Set && !req.Password.Set ||
+		req.AccountType.Set && req.AccountType.Value == nil || req.DisplayName.Set && req.DisplayName.Value == nil || req.IsAdmin.Set && req.IsAdmin.Value == nil || req.Status.Set && req.Status.Value == nil || req.Password.Set && req.Password.Value == nil {
 		httpx.Fail(c, httpx.BadRequest("empty patch or invalid null"))
 		return
 	}
@@ -233,6 +246,7 @@ func (h *Handler) updateUser(c *gin.Context) {
 		EmployeeNo:   req.EmployeeNo,
 		Department:   req.Department,
 		IsAdmin:      req.IsAdmin.Value,
+		IsReadOnly:   req.IsReadOnly.Value,
 		Status:       req.Status.Value,
 		Password:     req.Password.Value,
 	})

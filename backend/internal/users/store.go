@@ -29,6 +29,7 @@ type User struct {
 	Department     *string  `db:"department" json:"department"`
 	PasswordHash   string   `db:"password_hash" json:"-"`
 	IsAdmin        bool     `db:"is_admin" json:"is_admin"`
+	IsReadOnly     bool     `db:"is_read_only" json:"is_read_only"`
 	MustChangePwd  bool     `db:"must_change_pwd" json:"-"`
 	Status         string   `db:"status" json:"status"`
 	FailedAttempts int      `db:"failed_attempts" json:"-"`
@@ -53,7 +54,7 @@ func (s *Store) DB() *sqlx.DB { return s.db }
 func (s *Store) rebind(q string) string { return s.db.Rebind(q) }
 
 const columns = `id, username, display_name, employee_no, department, password_hash,
-	is_admin, account_type, must_change_pwd, status, failed_attempts, locked_until, last_login_at,
+	is_admin, is_read_only, account_type, must_change_pwd, status, failed_attempts, locked_until, last_login_at,
 	created_at, updated_at, operation_id`
 
 // GetByID 按主键取用户。
@@ -147,6 +148,7 @@ type CreateInput struct {
 	EmployeeNo    *string
 	Department    *string
 	IsAdmin       bool
+	IsReadOnly    bool
 	MustChangePwd bool
 }
 
@@ -196,6 +198,7 @@ func (s *Store) create(ctx context.Context, in CreateInput, onlyEmpty bool) (*Us
 		Department:    clean(in.Department),
 		PasswordHash:  hash,
 		IsAdmin:       in.IsAdmin,
+		IsReadOnly:    in.IsReadOnly,
 		MustChangePwd: in.MustChangePwd,
 		Status:        "active",
 		CreatedAt:     now,
@@ -231,7 +234,7 @@ func (s *Store) create(ctx context.Context, in CreateInput, onlyEmpty bool) (*Us
 	if err := validateOperations(w, u.OperationIDs); err != nil {
 		return nil, err
 	}
-	query, args, err := sqlx.Named(`INSERT INTO users (`+columns+`) VALUES (:id,:username,:display_name,:employee_no,:department,:password_hash,:is_admin,:account_type,:must_change_pwd,:status,:failed_attempts,:locked_until,:last_login_at,:created_at,:updated_at,:operation_id)`, u)
+	query, args, err := sqlx.Named(`INSERT INTO users (`+columns+`) VALUES (:id,:username,:display_name,:employee_no,:department,:password_hash,:is_admin,:is_read_only,:account_type,:must_change_pwd,:status,:failed_attempts,:locked_until,:last_login_at,:created_at,:updated_at,:operation_id)`, u)
 	if err != nil {
 		return nil, err
 	}
@@ -265,6 +268,7 @@ type UpdateInput struct {
 	EmployeeNo   httpx.Optional[string]
 	Department   httpx.Optional[string]
 	IsAdmin      *bool
+	IsReadOnly   *bool
 	Status       *string
 	Password     *string
 }
@@ -344,6 +348,9 @@ func (s *Store) Update(ctx context.Context, userID string, in UpdateInput) (*Use
 	if in.IsAdmin != nil {
 		u.IsAdmin = *in.IsAdmin
 	}
+	if in.IsReadOnly != nil {
+		u.IsReadOnly = *in.IsReadOnly
+	}
 	if in.Status != nil {
 		st := *in.Status
 		if st != "active" && st != "disabled" {
@@ -385,7 +392,7 @@ func (s *Store) Update(ctx context.Context, userID string, in UpdateInput) (*Use
 
 	query, args, err := sqlx.Named(`UPDATE users SET
 		display_name = :display_name, employee_no = :employee_no, department = :department, operation_id = :operation_id,
-		password_hash = :password_hash, is_admin = :is_admin, account_type = :account_type, status = :status,
+		password_hash = :password_hash, is_admin = :is_admin, is_read_only = :is_read_only, account_type = :account_type, status = :status,
 		failed_attempts = :failed_attempts, locked_until = :locked_until, updated_at = :updated_at
 		WHERE id = :id`, u)
 	if err != nil {
@@ -404,7 +411,7 @@ func (s *Store) Update(ctx context.Context, userID string, in UpdateInput) (*Use
 			return nil, err
 		}
 	}
-	if operationsChanged || before.IsAdmin != u.IsAdmin || in.AccountType != nil || in.Password != nil || in.Status != nil && *in.Status == "disabled" {
+	if operationsChanged || before.IsAdmin != u.IsAdmin || before.IsReadOnly != u.IsReadOnly || in.AccountType != nil || in.Password != nil || in.Status != nil && *in.Status == "disabled" {
 		if _, err = tx.ExecContext(ctx, tx.Rebind("UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL"), nowTime(), u.ID); err != nil {
 			return nil, err
 		}

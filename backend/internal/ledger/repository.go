@@ -123,6 +123,9 @@ func Write(ctx context.Context, db *sqlx.DB, req Request, clock func() time.Time
 	if w.Actor.ID == "" {
 		return fail(httpx.Unauthorized(""))
 	}
+	if w.Actor.ReadOnly {
+		return fail(httpx.NewError(403, "forbidden", "当前账户为只读，无法填报", map[string]string{"reason": "read_only"}))
+	}
 	h := sha256.Sum256(append([]byte(req.Method+"\x00"+req.Path+"\x00"+w.Actor.Kind+"\x00"), req.Raw...))
 	fingerprint := hex.EncodeToString(h[:])
 	var cached struct {
