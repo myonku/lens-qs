@@ -89,6 +89,7 @@ quantity 最大9007199254740991，单值和聚合必须精确；聚合超出该�
 | idempotency_key_reused / request_in_progress | 409  | 幂等键重用/处理中                                 |
 | invalid_measurement_unit                     | 422  | path；只允许“片”或其固定ID                      |
 | sampling_loss_forbidden                      | 422  | path；抽检不能填写LOSS                            |
+| total_qty_exceeds_previous_operation_qualified_qty | 422 | 正常检验累计总数超过已结束填报的上一道工序累计合格数 |
 | history_unavailable                          | 422  | history_started_at                                |
 | invalid_history_boundary                     | 422  | 非完整事务边界、上界不属于截止视图                |
 
@@ -421,7 +422,7 @@ POST正文 `{operation_id,inspection_kind?}`，operation_id为启用工序ID；�
 
 ### 6.3 GET /operation-groups/、POST /operation-groups//close|reopen
 
-GET无参数，200 `{group,progress}`。close/reopen正文 `{expected_version,reason}`，reason非空白必填，200返回同结构。关闭只限制新增及未归组单绑定；已有ACTIVE单补填、更正、取消不受影响。关闭不检查missing_fields，允许空组关闭，不联动其他工序/类型。
+GET无参数，200 `{group,progress}`。close/reopen正文 `{expected_version,reason}`，reason非空白必填，200返回同结构。关闭后本组可继续补填、更正和取消已有ACTIVE单，本组新增和绑定受限。关闭不检查missing_fields，允许空组关闭。后序正常检验写入时按[工序累计数量校验](#721-工序累计数量校验)读取前序状态。
 
 组占用改变及close/reopen推进version，纯内容保存不推进。原键重试回放，目标已处于指定状态的新键请求409 group_state_conflict。类型相反403，版本不符409，原因缺失400。
 
@@ -467,6 +468,12 @@ batch_no省略/null/空串/全空白归整批，响应batch_no=null、scope=WHOL
 | 组CLOSED | 新建或绑定   | 409 operation_group_closed  |
 
 details可含operation_group_id、existing_submission_ids、existing_scope、batch_no、allowed_action=edit_existing。先校验权限、组状态，再查模式/重复。不同组同名批号合法。同号冲突不能偷偷变成更新、生成随机批号或重建组绕过。
+
+### 7.2.1 工序累计数量校验
+
+累计数量校验仅适用于正常检验（`NORMAL`）。同一生产批内，按工序字典的 `sort_no`、`code` 升序对已有正常检验工序组排序，跳过兼容工序 `GENERAL`。上一道工序组为 `CLOSED` 且其合格数合计已知时，新建、批量新建、归组或修改已知检验总数后，本工序的累计检验总数不得超过上一道工序的累计合格数。两边均取有效单据当前版本的表头计数。后序未知检验总数允许后补，累计比较使用已知部分。上一道工序的任一有效单据缺少合格数时暂缓比较，空组的合格数合计为 0。
+
+超限返回 422 `validation_failed`，`details.reason=total_qty_exceeds_previous_operation_qualified_qty`，并返回 `path=counts.total_qty`、本工序组 ID、上一道工序组 ID 和名称、`total_qty` 与 `previous_operation_qualified_qty`。响应 `message` 包含上一道工序名称和两边的累计数量。结束或重新开放填报、上游更正及取消保留后序已保存的记录。
 
 ### 7.3 PATCH /submissions/
 
@@ -520,7 +527,7 @@ data除分页字段外含unknown_day_count，指满足其他非时间条件但�
 
 筛选、排序及分页参数同 `GET /submissions`。省略 `all` 或传 `all=false` 时导出指定页。传 `all=true` 时保留筛选和排序，忽略 `page` 和 `page_size`，导出全部匹配单据。`-all` 是同义参数，不能与 `all` 同时传入。只传参数名（如 `?-all`）等同于 `true`。200 直接返回 XLSX 附件 `submissions.xlsx`。
 
-按工序分工作表，未归组记录单独放在“未归组”。每个工作表第 1–2 行为汇总表头和总计，第 3 行留空，第 4 行为明细表头，第 5 行起每条匹配单据占一行。表头依次为表单号、样品型号、检验批次、检验时间、检验总数、合格品、不合格品和各不良项目。表头和数据行分别使用深绿和浅绿底色，内容居中。无匹配数据时返回“无匹配数据”工作表。
+按工序分工作表，未归组记录单独放在“未归组”。每个工作表第 1–2 行为汇总表头和总计，第 3 行留空，第 4 行为明细表头，第 5 行起每条匹配单据占一行。表头依次为表单号、样品型号、检验批次、检验时间、检验总数、合格品、不合格品、各不良项目和备注。备注取当前版本的单据备注 `content.remark`，缺失时留空，总计行的备注也留空。表头和数据行分别使用深绿和浅绿底色，内容居中。无匹配数据时返回“无匹配数据”工作表。
 
 样品型号取生产批的完整样品型号，缺失时取单据的样品原文。检验时间按单据录入精度显示，日期为 `YYYY-MM-DD`，时点为 UTC 秒精度，未录入时留空，总计行填 `-`。检验总数、合格品、不合格品取单据表头计数，缺失时留空。每个不良项目合计凹面、凸面和双面已录入的数量，未录入时留空，明确录入的零显示为 0。总计和明细使用同一批导出数据。
 

@@ -103,6 +103,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 	for _, defect := range formfields.DefectGroups {
 		headers = append(headers, defect.Label)
 	}
+	headers = append(headers, "备注")
 	lastCol, err := excelize.ColumnNumberToName(len(headers))
 	if err != nil {
 		return err
@@ -155,6 +156,8 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 				width = max(width, 26)
 			case "D":
 				width = max(width, 24)
+			case lastCol:
+				width = max(width, 36)
 			}
 			if err := book.SetColWidth(sheet, name, name, float64(width)); err != nil {
 				return err
@@ -169,7 +172,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 				return err
 			}
 		}
-		writeDataRow := func(row int, identity []any, contents []Content) error {
+		writeDataRow := func(row int, identity []any, contents []Content, remark string) error {
 			counts, err := AggregateCounts(contents)
 			if err != nil {
 				return err
@@ -180,6 +183,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 			}
 			values := append(identity, cellQuantity(counts.Total.Value), cellQuantity(counts.Qualified.Value), cellQuantity(counts.Defect.Value))
 			values = append(values, defects...)
+			values = append(values, remark)
 			return book.SetSheetRow(sheet, fmt.Sprintf("A%d", row), &values)
 		}
 		contents := make([]Content, len(group))
@@ -190,7 +194,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 			}
 			contents[j] = rev.Content
 		}
-		if err := writeDataRow(2, []any{"总计", "-", "-", "-"}, contents); err != nil {
+		if err := writeDataRow(2, []any{"总计", "-", "-", "-"}, contents, ""); err != nil {
 			return err
 		}
 		for j, record := range group {
@@ -204,7 +208,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 				inspected = content.InspectedDate
 			}
 			identity := []any{record.FormNo, model, cellText(record.BatchNo), cellText(inspected)}
-			if err := writeDataRow(5+j, identity, contents[j:j+1]); err != nil {
+			if err := writeDataRow(5+j, identity, contents[j:j+1], cellText(content.Remark)); err != nil {
 				return err
 			}
 		}

@@ -518,6 +518,12 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 			return Detail{}, e
 		}
 	}
+	if s.Kind == "NORMAL" && s.GroupID != nil && content.Counts.Total != nil &&
+		(needSlot || base.Counts.Total == nil || *content.Counts.Total != *base.Counts.Total) {
+		if e = r.checkPreviousOperationQuantity(*s.GroupID); e != nil {
+			return Detail{}, e
+		}
+	}
 	if e = w.Event("content_saved", "submission", s.ID, before, s, in.Reason); e != nil {
 		return Detail{}, e
 	}

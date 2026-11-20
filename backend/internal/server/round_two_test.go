@@ -31,7 +31,7 @@ func TestSubmissionExportAndShift(t *testing.T) {
 	lot := f.lot()
 	a := f.group(lot.ID, f.op("A"), f.token)
 	b := f.group(lot.ID, f.op("B"), f.token)
-	saved := f.save(a.ID, "1", `{"shift":"  夜班 / 特别  ","paper_inspected_date":"2026-11-05","counts":{"total_qty":10,"qualified_qty":7,"defect_qty":3},"lines":[{"seq":1,"defects":{"prick":{"concave":2,"convex":1},"scratch":{"convex":0}}},{"seq":2,"defects":{"prick":{"both":1}}}]}`)
+	saved := f.save(a.ID, "1", `{"shift":"  夜班 / 特别  ","remark":"旧单据备注","paper_inspected_date":"2026-11-05","counts":{"total_qty":10,"qualified_qty":7,"defect_qty":3},"lines":[{"seq":1,"remark":"明细备注","defects":{"prick":{"concave":2,"convex":1},"scratch":{"convex":0}}},{"seq":2,"defects":{"prick":{"both":1}}}]}`)
 	f.save(a.ID, "2", `{"paper_inspected_at":"2026-11-06T09:30:00+08:00","counts":{"total_qty":15,"qualified_qty":8,"defect_qty":7},"lines":[{"seq":1,"defects":{"prick":{"convex":5},"scratch":{"both":2}}}]}`)
 	f.save(b.ID, "1", `{"counts":{"total_qty":9}}`)
 	var current ledger.Detail
@@ -39,7 +39,7 @@ func TestSubmissionExportAndShift(t *testing.T) {
 	if current.Revision.Content.Shift == nil || *current.Revision.Content.Shift != "  夜班 / 特别  " {
 		t.Fatal("shift did not round trip")
 	}
-	f.call("PATCH", "/submissions/"+saved.Submission.ID, `{"expected_version":1,"patch":{"shift":null}}`, 200)
+	f.call("PATCH", "/submissions/"+saved.Submission.ID, `{"expected_version":1,"patch":{"shift":null,"remark":"当前单据备注\n第二行"}}`, 200)
 	export := func(query string) *excelize.File {
 		req := httptest.NewRequest("GET", "/api/v2/submissions/export?"+query, nil)
 		req.Header.Set("Authorization", "Bearer "+f.token)
@@ -75,6 +75,12 @@ func TestSubmissionExportAndShift(t *testing.T) {
 	for _, defect := range formfields.DefectGroups {
 		wantHeaders = append(wantHeaders, defect.Label)
 	}
+	wantHeaders = append(wantHeaders, "备注")
+	remarkCol, err := excelize.ColumnNumberToName(len(wantHeaders))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCell(book, a.OperationLabel, remarkCol+"2", "")
 	for _, row := range []int{1, 4} {
 		if !slices.Equal(aRows[row-1], wantHeaders) {
 			t.Fatalf("unexpected header row %d: %v", row, aRows[row-1])
@@ -95,6 +101,7 @@ func TestSubmissionExportAndShift(t *testing.T) {
 		checkCell(book, a.OperationLabel, fmt.Sprintf("D%d", row), inspected)
 		checkCell(book, a.OperationLabel, fmt.Sprintf("H%d", row), want[0])
 		checkCell(book, a.OperationLabel, fmt.Sprintf("I%d", row), want[1])
+		checkCell(book, a.OperationLabel, fmt.Sprintf("%s%d", remarkCol, row), map[string]string{"1": "当前单据备注\n第二行"}[batch])
 	}
 	for _, row := range []int{1, 2, 4, 5, 6} {
 		styleID, err := book.GetCellStyle(a.OperationLabel, fmt.Sprintf("A%d", row))
@@ -163,6 +170,7 @@ type apiFixture struct {
 type apiResponse struct {
 	Replay  bool            `json:"-"`
 	Code    string          `json:"code"`
+	Message string          `json:"message"`
 	Data    json.RawMessage `json:"data"`
 	Details map[string]any  `json:"details"`
 }
