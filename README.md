@@ -18,6 +18,8 @@
 | [表单号登记与工序合格率目标](docs/form-registration-and-pass-rate-targets.md) | 本轮改造范围及验收场景 |
 | [登记与目标验收记录](docs/form-registration-verification.md) | 本机装配、HTTP 验收和后端测试结果 |
 
+下一阶段的安排见[人员记忆、检验批次号与量测分流实施计划](docs/inspection-entry-and-measurement-plan.md)。
+
 当前后端结构版本为 `0013`。Windows 本机开发使用 SQLite，后端默认监听 `:8080`。日常开发和独立验收数据库的装配、管理员初始化及联调方法见[后端说明](backend/README.md)。
 
 阶段节点见[项目历史](docs/history.md)，详细计划和验证记录已[归档](archive/2026-11-06/README.md)。历史记录不替代当前业务和接口规格。2026-11-19 已将更新后的前端和当前后端重新部署到 `/data/deployments/lens-qs`，正式数据库使用 PostgreSQL 16，入口及运维方法见[部署说明](docs/deployment.md)。域名/HTTPS、恢复指标和质量记录保留期仍由后续工作确定。
