@@ -38,3 +38,5 @@
 33,褶皱/法兰边褶皱,flange_fold
 34,内挂流/挂流,inner_flow_glue
 35,法兰边凹痕,flange_recess
+36,CNC缺陷,cnc_defect
+37,DMC,dmc

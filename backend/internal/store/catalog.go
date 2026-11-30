@@ -27,7 +27,7 @@ func ReadCatalog(ctx context.Context, db *sqlx.DB, version string) (formfields.F
 		return c, e
 	}
 	e = json.Unmarshal([]byte(raw), &c)
-	if e == nil && version == "2" && !slices.ContainsFunc(c.Fields, func(f formfields.Field) bool { return f.Path == "shift" }) {
+	if e == nil && version == formfields.LegacySchemaVersion && !slices.ContainsFunc(c.Fields, func(f formfields.Field) bool { return f.Path == "shift" }) {
 		c.Fields = append(c.Fields, formfields.ShiftField(len(c.Fields)+1))
 	}
 	return c, e
@@ -42,8 +42,8 @@ func Templates(ctx context.Context, db *sqlx.DB, operationID string) ([]Template
 		Schema  string `db:"schema_version"`
 		Layout  string `db:"layout"`
 	}
-	q := `SELECT d.id,d.code,d.label,t.version,t.schema_version,t.layout FROM dict_items d CROSS JOIN form_templates t WHERE d.category='inspection_operation' AND t.version='general-1'`
-	args := []any{}
+	q := `SELECT d.id,d.code,d.label,t.version,t.schema_version,t.layout FROM dict_items d CROSS JOIN form_templates t WHERE d.category='inspection_operation' AND t.version=?`
+	args := []any{formfields.CurrentTemplateVersion}
 	if operationID == "" {
 		q += ` AND d.active=1`
 	} else {

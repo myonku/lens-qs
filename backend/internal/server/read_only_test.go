@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/myonku/lens-qs-api/internal/ledger"
 	"github.com/myonku/lens-qs-api/internal/users"
 )
 
@@ -42,9 +41,9 @@ func TestReadOnlySubmissionPermissions(t *testing.T) {
 	}
 
 	token := login(staff.Username, false)
-	const draftBody = `{"content":{}}`
-	var draft ledger.Detail
-	decode(t, f.request("POST", "/api/v2/submissions", draftBody, token, "draft", 201).Data, &draft)
+	newBatch := fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"batch-2","content":{}}`, group.ID)
+	f.request("POST", "/api/v2/submissions", newBatch, token, "staff-save", 201)
+	draft := f.legacySubmission(staff.ID, "legacy", `{}`)
 	f.request("PATCH", "/api/v2/users/"+staff.ID, `{"is_read_only":true}`, token, "", 403)
 	f.call("PATCH", "/users/"+staff.ID, `{"is_read_only":null}`, 400)
 	f.call("PATCH", "/users/"+staff.ID, `{"is_read_only":true}`, 200)
@@ -65,8 +64,8 @@ func TestReadOnlySubmissionPermissions(t *testing.T) {
 			{"POST", groupPath + "/close", action},
 			{"POST", groupPath + "/reopen", action},
 			{"POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{}}`, group.ID)},
-			{"POST", "/api/v2/submissions", draftBody},
-			{"POST", "/api/v2/submissions/batch", `{"items":[` + draftBody + `]}`},
+			{"POST", "/api/v2/submissions", newBatch},
+			{"POST", "/api/v2/submissions/batch", `{"items":[` + newBatch + `]}`},
 			{"PATCH", submissionPath, `{"expected_version":1,"patch":{"remark":"blocked"}}`},
 			{"PATCH", "/api/v2/submissions/" + draft.Submission.ID, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, group.ID)},
 			{"POST", submissionPath + "/cancel", action},
@@ -78,7 +77,7 @@ func TestReadOnlySubmissionPermissions(t *testing.T) {
 		}
 		f.request("GET", submissionPath, "", account, "", 200)
 	}
-	f.request("POST", "/api/v2/submissions", draftBody, token, "draft", 403)
+	f.request("POST", "/api/v2/submissions", newBatch, token, "staff-save", 403)
 	exportReq := httptest.NewRequest("GET", "/api/v2/submissions/export", nil)
 	exportReq.Header.Set("Authorization", "Bearer "+token)
 	w := httptest.NewRecorder()

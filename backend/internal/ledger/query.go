@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/myonku/lens-qs-api/internal/formfields"
 	"github.com/myonku/lens-qs-api/internal/pkg/httpx"
 	"github.com/myonku/lens-qs-api/internal/store"
 )
@@ -19,14 +20,29 @@ import (
 // selected exclusively from this whitelist, never from user supplied SQL.
 var filterColumns = map[string]string{
 	"product_lot_id": "g.product_lot_id", "operation_group_id": "s.operation_group_id", "operation_id": "g.operation_id",
+	"shared_form_no": "p.shared_form_no", "sample_type_id": "p.sample_type_id", "sample_identity": "p.sample_identity",
 	"inspection_kind": "s.inspection_kind", "state": "s.state", "scope": "s.scope", "batch_no": "s.batch_no",
 	"machine_no": "r.machine_no", "paper_inspector": "r.paper_inspector", "paper_submitter": "r.paper_submitter",
 	"paper_machine_operator": "r.paper_machine_operator", "paper_handover_by": "r.paper_handover_by",
-	"sample_project": "r.sample_project", "sample_model": "r.sample_model", "sample_spec": "r.sample_spec", "sample_size": "r.sample_size", "sample_side": "r.sample_side",
+	"sample_raw": sampleSQL("sample_raw"), "sample_project": sampleSQL("sample_project"), "sample_model": sampleSQL("sample_model"),
+	"sample_spec": sampleSQL("sample_spec"), "sample_size": sampleSQL("sample_size"), "sample_side": sampleSQL("sample_side"),
 	"created_by": "s.created_by", "last_saved_by": "s.last_saved_by",
 }
 
 const joined = ` FROM inspection_submissions s JOIN submission_revisions r ON r.id=s.current_revision_id AND r.submission_id=s.id LEFT JOIN operation_groups g ON g.id=s.operation_group_id LEFT JOIN product_lots p ON p.id=g.product_lot_id`
+
+func sampleSQL(column string) string {
+	return "(CASE WHEN p.sample_type_id IS NOT NULL THEN p." + column + " ELSE r." + column + " END)"
+}
+
+func missingTextSQL(value string) string {
+	const spaces = "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+	return "(COALESCE(LTRIM(" + value + ",'" + spaces + "'),'')='')"
+}
+
+// Registration corrections can change the sample-raw requirement without a save.
+var currentCompletenessSQL = `(CASE WHEN p.sample_type_id IS NULL THEN r.is_complete
+	WHEN (r.is_complete=1 OR r.missing_fields='["sample_raw"]') AND NOT ` + missingTextSQL("p.sample_raw") + ` THEN 1 ELSE 0 END)`
 
 type Filter struct {
 	Values      url.Values
@@ -134,7 +150,7 @@ func (f Filter) where(ignoreTime bool) (string, []any) {
 		parts = append(parts, `r.paper_unit_text='片'`)
 	}
 	if f.Values.Has("keyword") {
-		parts = append(parts, "(r.sample_raw LIKE ? ESCAPE '!' OR p.shared_form_no LIKE ? ESCAPE '!' OR p.sample_identity LIKE ? ESCAPE '!')")
+		parts = append(parts, "("+sampleSQL("sample_raw")+" LIKE ? ESCAPE '!' OR p.shared_form_no LIKE ? ESCAPE '!' OR p.sample_identity LIKE ? ESCAPE '!')")
 		k := contains(f.Values.Get("keyword"))
 		args = append(args, k, k, k)
 	}
@@ -150,18 +166,11 @@ func (f Filter) where(ignoreTime bool) (string, []any) {
 		if f.Values.Get("incomplete") == "true" {
 			n = 0
 		}
-		parts = append(parts, "r.is_complete=?")
+		parts = append(parts, currentCompletenessSQL+"=?")
 		args = append(args, n)
 	}
 	if f.Values.Has("sample_project_missing") {
-		// Match strings.TrimSpace's Unicode whitespace semantics in both SQL
-		// dialects without relying on their different TRIM character sets.
-		value := "r.sample_project"
-		for _, space := range "\t\n\v\f\r \u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000" {
-			value = "REPLACE(" + value + ",?,'')"
-			args = append(args, string(space))
-		}
-		p := "(r.sample_project IS NULL OR " + value + "='')"
+		p := missingTextSQL(sampleSQL("sample_project"))
 		if f.Values.Get("sample_project_missing") == "false" {
 			p = "NOT " + p
 		}
@@ -220,7 +229,7 @@ func (r revisionRow) revision() (Revision, error) {
 	e := json.Unmarshal([]byte(r.Content), &out.Content)
 	return out, e
 }
-func details(ctx context.Context, q store.Reader, subs []Submission, at time.Time) ([]Detail, error) {
+func details(ctx context.Context, q store.Reader, subs []Submission, at time.Time, historicalLot *ProductLot) ([]Detail, error) {
 	out := make([]Detail, 0, len(subs))
 	if len(subs) > 500 {
 		for start := 0; start < len(subs); start += 500 {
@@ -228,7 +237,7 @@ func details(ctx context.Context, q store.Reader, subs []Submission, at time.Tim
 			if end > len(subs) {
 				end = len(subs)
 			}
-			ds, e := details(ctx, q, subs[start:end], at)
+			ds, e := details(ctx, q, subs[start:end], at, historicalLot)
 			if e != nil {
 				return nil, e
 			}
@@ -258,7 +267,7 @@ func details(ctx context.Context, q store.Reader, subs []Submission, at time.Tim
 		if e != nil {
 			return nil, e
 		}
-		if rev.Schema != "2" {
+		if rev.Schema != formfields.LegacySchemaVersion && rev.Schema != formfields.CurrentSchemaVersion {
 			return nil, fmt.Errorf("unsupported saved schema %s", rev.Schema)
 		}
 		decoded = append(decoded, rev)
@@ -269,18 +278,68 @@ func details(ctx context.Context, q store.Reader, subs []Submission, at time.Tim
 	for _, rev := range decoded {
 		versions[rev.ID] = rev
 	}
+	lots := map[string]*ProductLot{}
+	if historicalLot == nil {
+		lots, e = lotsByGroup(ctx, q, subs)
+		if e != nil {
+			return nil, e
+		}
+	}
 	for _, s := range subs {
 		rev, ok := versions[s.CurrentRevisionID]
 		if !ok || rev.SubmissionID != s.ID {
 			return nil, fmt.Errorf("invalid revision ownership")
 		}
+		var lot *ProductLot
+		if s.GroupID != nil {
+			lot = historicalLot
+			if lot == nil {
+				lot = lots[*s.GroupID]
+			}
+			if lot == nil {
+				return nil, fmt.Errorf("missing product lot for group %s", *s.GroupID)
+			}
+			lot.applyTo(&rev.Content)
+		}
 		d, issues, e := Derive(rev.Content, s.GroupID != nil, at)
 		if e != nil {
 			return nil, e
 		}
-		out = append(out, Detail{s, rev, d, issues})
+		out = append(out, Detail{s, rev, d, issues, lot})
 	}
 	return out, nil
+}
+
+func lotsByGroup(ctx context.Context, q store.Reader, subs []Submission) (map[string]*ProductLot, error) {
+	lots := map[string]*ProductLot{}
+	ids := []string{}
+	for _, sub := range subs {
+		if sub.GroupID != nil {
+			id := *sub.GroupID
+			if _, seen := lots[id]; !seen {
+				ids = append(ids, id)
+				lots[id] = nil
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return lots, nil
+	}
+	query, args, err := sqlx.In(`SELECT g.id AS group_id,`+lotColumns+lotTable+` JOIN operation_groups g ON g.product_lot_id=p.id WHERE g.id IN (?)`, ids)
+	if err != nil {
+		return nil, err
+	}
+	var rows []struct {
+		GroupID string `db:"group_id"`
+		ProductLot
+	}
+	if err = q.SelectContext(ctx, &rows, q.Rebind(query), args...); err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		lots[rows[i].GroupID] = &rows[i].ProductLot
+	}
+	return lots, nil
 }
 
 type Progress struct {
@@ -305,7 +364,7 @@ func groupDetail(ctx context.Context, q store.Reader, id string) (GroupDetail, e
 		Cancelled  int `db:"cancelled"`
 		Incomplete int `db:"incomplete"`
 	}
-	e = q.GetContext(ctx, &p, q.Rebind(`SELECT COUNT(*) registered,COALESCE(SUM(CASE WHEN s.state='ACTIVE' THEN 1 ELSE 0 END),0) active,COALESCE(SUM(CASE WHEN s.state='CANCELLED' THEN 1 ELSE 0 END),0) cancelled,COALESCE(SUM(CASE WHEN s.state='ACTIVE' AND r.is_complete=0 THEN 1 ELSE 0 END),0) incomplete`+joined+` WHERE s.operation_group_id=?`), id)
+	e = q.GetContext(ctx, &p, q.Rebind(`SELECT COUNT(*) registered,COALESCE(SUM(CASE WHEN s.state='ACTIVE' THEN 1 ELSE 0 END),0) active,COALESCE(SUM(CASE WHEN s.state='CANCELLED' THEN 1 ELSE 0 END),0) cancelled,COALESCE(SUM(CASE WHEN s.state='ACTIVE' AND `+currentCompletenessSQL+`=0 THEN 1 ELSE 0 END),0) incomplete`+joined+` WHERE s.operation_group_id=?`), id)
 	return GroupDetail{g, Progress{p.Registered, p.Active, p.Cancelled, p.Incomplete}}, e
 }
 
@@ -336,6 +395,6 @@ func list(ctx context.Context, q store.Reader, f Filter, at time.Time) (ListResu
 		return out, e
 	}
 	var e error
-	out.Items, e = details(ctx, q, subs, at)
+	out.Items, e = details(ctx, q, subs, at, nil)
 	return out, e
 }

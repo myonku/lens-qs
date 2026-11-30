@@ -59,6 +59,9 @@ type Content struct {
 	InspectedAt          *string          `json:"paper_inspected_at"`
 	MachineNo            *string          `json:"machine_no"`
 	Shift                *string          `json:"shift"`
+	SharedFormNo         *string          `json:"shared_form_no"`
+	SampleTypeID         *string          `json:"sample_type_id"`
+	SampleIdentity       *string          `json:"sample_identity"`
 	SampleRaw            *string          `json:"sample_raw"`
 	SampleProject        *string          `json:"sample_project"`
 	SampleModel          *string          `json:"sample_model"`
@@ -467,14 +470,19 @@ type Summary struct {
 }
 
 func AggregateCounts(contents []Content) (Summary, error) {
+	return aggregateCountValues(len(contents), func(i int) Counts { return contents[i].Counts })
+}
+
+func aggregateCountValues(count int, at func(int) Counts) (Summary, error) {
 	s := Summary{}
 	units := []*CountUnit{&s.Total, &s.Qualified, &s.Defect}
 	bad := false
-	for _, c := range contents {
-		if c.Counts.Total != nil && c.Counts.Qualified != nil && *c.Counts.Qualified > *c.Counts.Total {
+	for i := 0; i < count; i++ {
+		c := at(i)
+		if c.Total != nil && c.Qualified != nil && *c.Qualified > *c.Total {
 			bad = true
 		}
-		for j, n := range []*int64{c.Counts.Total, c.Counts.Qualified, c.Counts.Defect} {
+		for j, n := range []*int64{c.Total, c.Qualified, c.Defect} {
 			if n == nil {
 				units[j].UnknownCount++
 			} else {
@@ -495,7 +503,7 @@ func AggregateCounts(contents []Content) (Summary, error) {
 	}
 	r := ""
 	switch {
-	case len(contents) == 0:
+	case count == 0:
 		r = "no_records"
 	case !s.Total.Complete:
 		r = "incomplete_denominator"

@@ -16,14 +16,15 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/myonku/lens-qs-api/data"
 	"github.com/myonku/lens-qs-api/internal/formfields"
 	"github.com/myonku/lens-qs-api/migrations"
 )
 
-const LatestSchemaVersion = 11
+const LatestSchemaVersion = 13
 
-// Initialize is the only empty-database entry; known old databases must use
-// Rebuild with an inventory fingerprint and verified backup at the CLI boundary.
+// Initialize handles empty databases. The CLI uses Rebuild or Upgrade for
+// older databases, with an inventory fingerprint and verified backup.
 func Initialize(ctx context.Context, db *sqlx.DB, driver string) error {
 	rows, err := AppliedMigrations(ctx, db)
 	if err != nil {
@@ -175,6 +176,21 @@ func migrate(ctx context.Context, db *sqlx.DB, driver string, limit int, explici
 				return nil, fmt.Errorf("migration %s: %w", names[v], err)
 			}
 		}
+		if v == 12 || v == 13 {
+			types, e := data.ReferenceSampleTypes()
+			if e != nil {
+				return nil, e
+			}
+			for _, sample := range types {
+				if v == 12 && sample.SeqNo > "22" {
+					continue
+				}
+				if _, e = tx.NamedExecContext(ctx, `INSERT INTO sample_types(id,seq_no,drawing_no,sample_model,sample_spec,sample_size,sample_side)
+					VALUES(:id,:seq_no,:drawing_no,:sample_model,:sample_spec,:sample_size,:sample_side) ON CONFLICT(id) DO NOTHING`, sample); e != nil {
+					return nil, e
+				}
+			}
+		}
 		if _, err = tx.ExecContext(ctx, tx.Rebind(`INSERT INTO schema_migrations VALUES(?,?,?)`), v, names[v], nowText()); err != nil {
 			return nil, err
 		}
@@ -183,21 +199,37 @@ func migrate(ctx context.Context, db *sqlx.DB, driver string, limit int, explici
 		}
 		out = append(out, names[v])
 	}
-	if limit >= 7 && !applied[7] {
-		definition, _ := json.Marshal(formfields.Catalog())
-		layout, _ := json.Marshal(formfields.Layout())
-		if _, err = tx.ExecContext(ctx, tx.Rebind(`INSERT INTO field_schemas VALUES(?,?)`), "2", string(definition)); err != nil {
+	for _, catalog := range []struct {
+		migration int
+		schema    string
+		template  string
+	}{
+		{7, formfields.LegacySchemaVersion, formfields.LegacyTemplateVersion},
+		{13, formfields.CurrentSchemaVersion, formfields.CurrentTemplateVersion},
+	} {
+		if limit < catalog.migration || applied[catalog.migration] {
+			continue
+		}
+		definition, _ := json.Marshal(formfields.Catalog(catalog.schema))
+		layout, _ := json.Marshal(formfields.Layout(catalog.schema))
+		if _, err = tx.ExecContext(ctx, tx.Rebind(`INSERT INTO field_schemas VALUES(?,?)`), catalog.schema, string(definition)); err != nil {
 			return nil, err
 		}
-		if _, err = tx.ExecContext(ctx, tx.Rebind(`INSERT INTO form_templates VALUES(?,?,?)`), "general-1", "2", string(layout)); err != nil {
+		if _, err = tx.ExecContext(ctx, tx.Rebind(`INSERT INTO form_templates VALUES(?,?,?)`), catalog.template, catalog.schema, string(layout)); err != nil {
 			return nil, err
 		}
-
 	}
 	if before != "" {
 		if err = receipt(ctx, tx, before); err != nil {
 			return nil, err
 		}
+	}
+	if limit >= 13 && !applied[13] {
+		write, err := upgradeSamplingCompletion(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		return out, write.Commit()
 	}
 	return out, tx.Commit()
 }
@@ -254,7 +286,13 @@ func CheckReady(ctx context.Context, db *sqlx.DB, driver string) error {
 	if err = db.GetContext(ctx, &n, `SELECT COUNT(*) FROM shared_catalog_state WHERE id=1`); err != nil || n != 1 {
 		return fmt.Errorf("missing shared catalog version")
 	}
-	for _, query := range []string{`SELECT paper_unit_text FROM submission_revisions LIMIT 0`, `SELECT is_rx FROM sample_drawings LIMIT 0`} {
+	for _, query := range []string{
+		`SELECT paper_unit_text FROM submission_revisions LIMIT 0`, `SELECT is_rx FROM sample_drawings LIMIT 0`,
+		`SELECT sample_type_id,initial_qty,initial_qty_locked FROM product_lots LIMIT 0`,
+		`SELECT id,seq_no,drawing_no,sample_model,sample_spec,sample_size,sample_side FROM sample_types LIMIT 0`,
+		`SELECT inspection_kind,operation_id,member_key,target_hundredths,version FROM pass_rate_targets LIMIT 0`,
+		`SELECT target_id,sample_type_id FROM pass_rate_target_members LIMIT 0`,
+	} {
 		rows, e := db.QueryxContext(ctx, query)
 		if e != nil {
 			return fmt.Errorf("incompatible business shape")
@@ -279,14 +317,16 @@ func CheckReady(ctx context.Context, db *sqlx.DB, driver string) error {
 		return fmt.Errorf("incompatible revision line shape")
 	}
 	lineRows.Close()
-	catalog, e := ReadCatalog(ctx, db, "2")
-	if e != nil {
-		return e
-	}
-	actual, _ := json.Marshal(catalog)
-	expected, _ := json.Marshal(formfields.Catalog())
-	if string(actual) != string(expected) {
-		return fmt.Errorf("immutable field schema mismatch")
+	for _, version := range []string{formfields.LegacySchemaVersion, formfields.CurrentSchemaVersion} {
+		catalog, e := ReadCatalog(ctx, db, version)
+		if e != nil {
+			return e
+		}
+		actual, _ := json.Marshal(catalog)
+		expected, _ := json.Marshal(formfields.Catalog(version))
+		if string(actual) != string(expected) {
+			return fmt.Errorf("immutable field schema mismatch for version %s", version)
+		}
 	}
 	return nil
 }
@@ -326,11 +366,4 @@ func splitStatements(sqlText string) []string {
 		out = append(out, stmt)
 	}
 	return out
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "..."
 }

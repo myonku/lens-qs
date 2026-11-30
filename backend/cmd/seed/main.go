@@ -5,8 +5,8 @@
 //	go run ./cmd/seed                 # 字典 + 参考部件号（仅填补缺项，不覆盖人工资料）
 //	go run ./cmd/seed -drawings-only  # 只导入参考部件号
 //
-// 说明：参考部件号清单来自业务方提供的图纸清单（序号 05~22）。
-// 它**仅供参考**：现场输入与清单不一致属于正常情况，系统不会因此拒绝保存（需求 B-6）。
+// 本命令补齐一般参考部件号，供样品辅助解析使用。
+// 结构迁移从同一 CSV 装载公共登记与合格率目标使用的完整样品类型。
 package main
 
 import (
@@ -76,6 +76,7 @@ func seedDict(ctx context.Context, st *dictionary.Store) error {
 		// 型号（附加成分的含义未确认，仅作为可选值，冗余处理）
 		{dictionary.CategorySampleModel, "VID1", "VID1", 10},
 		{dictionary.CategorySampleModel, "VID1 Rx", "VID1 Rx", 11},
+		{dictionary.CategorySampleModel, "SINGLET", "SINGLET", 13},
 		{dictionary.CategorySampleModel, "VID2", "VID2", 20},
 
 		// 规格 / 大小 / 左右
@@ -151,7 +152,7 @@ func applyDimensions(d *dictionary.Drawing, drawing string) {
 	tokens := strings.FieldsFunc(upper, func(r rune) bool {
 		return r == '-' || r == ' ' || r == '_'
 	})
-	for _, tok := range tokens {
+	for i, tok := range tokens {
 		switch tok {
 		case "S1", "S2":
 			v := tok
@@ -162,11 +163,11 @@ func applyDimensions(d *dictionary.Drawing, drawing string) {
 		case "L", "R":
 			v := tok
 			d.SideCode = &v
-		case "VID1", "VID2":
+		case "VID1", "VID2", "SINGLET":
 			v := tok
 			d.ModelCode = &v
 		case "RX":
-			v := true
+			v := i == 0 || tokens[i-1] != "NON"
 			d.IsRx = &v
 		case "MONOC":
 			v := "MONOC"

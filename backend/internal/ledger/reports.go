@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/jmoiron/sqlx"
 	"github.com/myonku/lens-qs-api/internal/pkg/httpx"
 	"github.com/myonku/lens-qs-api/internal/store"
 )
@@ -160,7 +159,7 @@ func (h HTTP) productReport(c *gin.Context) {
 		if at != "" && at > s.AsofTime {
 			return nil, invalid("future_as_of", "as_of")
 		}
-		if _, e := readOne[ProductLot](ctx, q, `SELECT * FROM product_lots WHERE id=?`, c.Param("id")); e != nil {
+		if _, e := getLot(ctx, q, c.Param("id")); e != nil {
 			return nil, e
 		}
 		cutoff := at
@@ -249,7 +248,7 @@ func (h HTTP) productReport(c *gin.Context) {
 			}
 			return a.ID > b.ID
 		})
-		ds, e := details(ctx, q, selected, snapshotNow(cutoff))
+		ds, e := details(ctx, q, selected, snapshotNow(cutoff), lot)
 		if e != nil {
 			return nil, e
 		}
@@ -341,7 +340,7 @@ func (h HTTP) operationReport(c *gin.Context) {
 			Cancelled  int `db:"cancelled"`
 			Incomplete int `db:"incomplete"`
 		}
-		e = q.GetContext(ctx, &counts, q.Rebind(`SELECT COALESCE(SUM(CASE WHEN s.state='ACTIVE' THEN 1 ELSE 0 END),0) active,COALESCE(SUM(CASE WHEN s.state='CANCELLED' THEN 1 ELSE 0 END),0) cancelled,COALESCE(SUM(CASE WHEN s.state='ACTIVE' AND r.is_complete=0 THEN 1 ELSE 0 END),0) incomplete`+joined+where), args...)
+		e = q.GetContext(ctx, &counts, q.Rebind(`SELECT COALESCE(SUM(CASE WHEN s.state='ACTIVE' THEN 1 ELSE 0 END),0) active,COALESCE(SUM(CASE WHEN s.state='CANCELLED' THEN 1 ELSE 0 END),0) cancelled,COALESCE(SUM(CASE WHEN s.state='ACTIVE' AND `+currentCompletenessSQL+`=0 THEN 1 ELSE 0 END),0) incomplete`+joined+where), args...)
 		if e != nil {
 			return nil, e
 		}
@@ -353,31 +352,8 @@ func (h HTTP) operationReport(c *gin.Context) {
 			RevisionID string `json:"listing_revision_id"`
 		}
 		items := []listing{}
-		lotMap := map[string]ProductLot{}
-		ids := []string{}
 		for _, d := range l.Items {
-			ids = append(ids, *d.Submission.GroupID)
-		}
-		if len(ids) > 0 {
-			sqlQuery, args, e := sqlx.In(`SELECT g.id group_id,p.id,p.shared_form_no,p.sample_identity FROM operation_groups g JOIN product_lots p ON p.id=g.product_lot_id WHERE g.id IN (?)`, ids)
-			if e != nil {
-				return nil, e
-			}
-			var rows []struct {
-				GroupID  string `db:"group_id"`
-				ID       string `db:"id"`
-				Shared   string `db:"shared_form_no"`
-				Identity string `db:"sample_identity"`
-			}
-			if e = q.SelectContext(ctx, &rows, q.Rebind(sqlQuery), args...); e != nil {
-				return nil, e
-			}
-			for _, r := range rows {
-				lotMap[r.GroupID] = ProductLot{ID: r.ID, SharedFormNo: r.Shared, SampleIdentity: r.Identity}
-			}
-		}
-		for _, d := range l.Items {
-			lot := lotMap[*d.Submission.GroupID]
+			lot := d.Lot
 			items = append(items, listing{d, lot.ID, lot.SharedFormNo, lot.SampleIdentity, d.Revision.ID})
 		}
 		return gin.H{"operation": op, "items": items, "total": l.Total, "page": l.Page, "page_size": l.Size, "summary": rangeSummary, "active_count": counts.Active, "cancelled_count": counts.Cancelled, "incomplete_count": counts.Incomplete, "unknown_day_count": l.Unknown, "date_basis": f.Basis, "from": v.Get("from"), "to": v.Get("to"), "as_of": s.AsofTime, "through_event_id": s.AsofEventID}, nil
@@ -429,7 +405,7 @@ func (h HTTP) audit(c *gin.Context) {
 		httpx.Fail(c, e)
 		return
 	}
-	entities := map[string]bool{"product_lot": true, "operation_group": true, "submission": true, "user": true, "dict_item": true, "sample_cache": true, "auth": true}
+	entities := map[string]bool{"product_lot": true, "operation_group": true, "submission": true, "pass_rate_target": true, "user": true, "dict_item": true, "sample_cache": true, "auth": true}
 	if c.Request.URL.Query().Has("entity") && !entities[c.Query("entity")] {
 		httpx.Fail(c, httpx.BadRequest("非法 entity"))
 		return

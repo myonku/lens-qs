@@ -22,10 +22,14 @@ func TestG2CatalogAndWhitespaceQuery(t *testing.T) {
 		} `json:"defect_categories"`
 	}
 	decode(t, f.call("GET", "/form-fields", "", 200).Data, &catalog)
-	if len(catalog.Surfaces) != 3 || catalog.Surfaces[0].Code != "concave" || catalog.Surfaces[0].Label != "凹面" || len(catalog.Defects) != 35 || catalog.Defects[34].Order != 35 {
+	if len(catalog.Surfaces) != 3 || catalog.Surfaces[0].Code != "concave" || catalog.Surfaces[0].Label != "凹面" || len(catalog.Defects) != 37 || catalog.Defects[35].Code != "cnc_defect" || catalog.Defects[36].Code != "dmc" {
 		t.Fatal(catalog)
 	}
-	f.save("", "", `{"sample_project":"\t　 ","sample_raw":"CaseSensitive"}`)
+	decode(t, f.call("GET", "/form-fields?schema_version=2", "", 200).Data, &catalog)
+	if len(catalog.Defects) != 35 || catalog.Defects[34].Order != 35 {
+		t.Fatal("legacy defect catalog changed", catalog)
+	}
+	f.legacySubmission(f.uid, "", `{"sample_project":"\t　 ","sample_raw":"CaseSensitive"}`)
 	var list struct {
 		Total int `json:"total"`
 	}
@@ -92,10 +96,10 @@ func TestG2DrawingsBeyond500AndFullConfirmation(t *testing.T) {
 }
 func TestG2HistoricalBindingAndClosedGroup(t *testing.T) {
 	f := newAPI(t)
-	lot := f.lot()
+	lot := f.register("QS-HISTORY", sample05, 100)
 	op := f.op("A")
 	g := f.group(lot.ID, op, f.token)
-	u := f.save("", "a", record)
+	u := f.legacySubmission(f.uid, "a", `{"counts":{"total_qty":100,"qualified_qty":96}}`)
 	before := f.call("GET", "/reports/product-lots/"+lot.ID, "", 200)
 	var snap struct {
 		At       string   `json:"as_of"`
@@ -110,12 +114,14 @@ func TestG2HistoricalBindingAndClosedGroup(t *testing.T) {
 	f.call("PATCH", "/submissions/"+u.Submission.ID, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, g.ID), 200)
 	var gd ledger.GroupDetail
 	decode(t, f.call("GET", "/operation-groups/"+g.ID, "", 200).Data, &gd)
-	f.call("POST", "/operation-groups/"+g.ID+"/close", fmt.Sprintf(`{"expected_version":%d,"reason":"结束"}`, gd.Group.Version), 200)
+	if gd.Group.State != "CLOSED" || gd.Group.CloseKind != "AUTO" {
+		t.Fatal("binding did not close the full group", gd)
+	}
 	after := f.call("GET", fixed, "", 200)
 	if string(before.Data) != string(after.Data) {
 		t.Fatal("binding or closing leaked into past")
 	}
-	unbound := f.save("", "b", `{}`)
+	unbound := f.legacySubmission(f.uid, "b", `{}`)
 	f.call("PATCH", "/submissions/"+unbound.Submission.ID, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, g.ID), 409)
 	f.call("POST", "/submissions/"+u.Submission.ID+"/cancel", `{"expected_version":2,"reason":"取消"}`, 200)
 	var final ledger.Detail

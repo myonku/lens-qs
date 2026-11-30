@@ -2,9 +2,115 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"path/filepath"
+	"reflect"
 	"testing"
+
+	"github.com/myonku/lens-qs-api/data"
 )
+
+func TestUpgradeFromTwelveReleasesSamplingOnlyLock(t *testing.T) {
+	db, driver := FixtureDB(t, false)
+	ctx := context.Background()
+	if _, err := migrate(ctx, db, driver, 12, true); err != nil {
+		t.Fatal(err)
+	}
+	var samples int
+	if err := db.Get(&samples, `SELECT COUNT(*) FROM sample_types`); err != nil || samples != 18 {
+		t.Fatal("fixture must have the original catalog", samples, err)
+	}
+	setup, err := BeginWrite(ctx, db, "", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer setup.Close()
+	for _, stmt := range []string{
+		`INSERT INTO users(id,username,password_hash,created_at,updated_at) VALUES('legacy','legacy','fixture-hash','2026-11-05T00:00:00Z','2026-11-05T00:00:00Z')`,
+		`INSERT INTO dict_items(id,category,code,label,active,created_at,updated_at) VALUES('op','inspection_operation','A','A',1,'2026-11-05T00:00:00Z','2026-11-05T00:00:00Z')`,
+		`INSERT INTO product_lots(id,shared_form_no,sample_identity,sample_identity_key,version,created_by,created_at,sample_type_id,initial_qty,initial_qty_locked)
+			VALUES('sampled','SAMPLED','X','X',1,'legacy','2026-11-05T00:00:00Z','sample-type-05',100,1),
+			('normal','NORMAL','X','X',1,'legacy','2026-11-05T00:00:00Z','sample-type-05',100,1)`,
+		`INSERT INTO operation_groups(id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,batch_mode,version,created_by,created_at)
+			VALUES('sampled-group','sampled','op','A','A','SAMPLING','general-1','CLOSED','EMPTY',2,'legacy','2026-11-05T00:00:00Z'),
+			('normal-group','normal','op','A','A','NORMAL','general-1','OPEN','EMPTY',2,'legacy','2026-11-05T00:00:00Z')`,
+		`INSERT INTO inspection_submissions(id,operation_group_id,scope,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at)
+			VALUES('normal-sub','normal-group','WHOLE','NORMAL','CANCELLED',2,'normal-rev','legacy','2026-11-05T00:00:00Z','legacy','2026-11-05T00:00:00Z')`,
+		`INSERT INTO submission_revisions(id,submission_id,revision_no,template_version,content_schema_version,content_json,saved_by,saved_actor_name,saved_at,is_complete,missing_fields)
+			VALUES('normal-rev','normal-sub',1,'general-1','2','{}','legacy','legacy','2026-11-05T00:00:00Z',0,'[]')`,
+	} {
+		if _, err := setup.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = setup.Event("lock_initial_qty", "product_lot", "sampled", nil, json.RawMessage(`{"id":"sampled","initial_qty_locked":true,"version":1}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = setup.Event("state", "operation_group", "sampled-group", nil, json.RawMessage(`{"id":"sampled-group","reporting_state":"CLOSED","version":2}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = setup.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := Inspect(ctx, db, driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = Upgrade(ctx, db, driver, inv.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err = CheckReady(ctx, db, driver); err != nil {
+		t.Fatal(err)
+	}
+	var sampled, normal, events int
+	var state string
+	if err = db.QueryRow(`SELECT p.initial_qty_locked,n.initial_qty_locked,g.reporting_state,
+		(SELECT COUNT(*) FROM business_events WHERE
+			(action='release_sampling_quantity_lock' AND before_json LIKE '%true%') OR
+			(action='disable_sampling_completion' AND before_json LIKE '%CLOSED%'))
+		FROM product_lots p CROSS JOIN product_lots n CROSS JOIN operation_groups g
+		WHERE p.id='sampled' AND n.id='normal' AND g.id='sampled-group'`).Scan(&sampled, &normal, &state, &events); err != nil || sampled != 0 || normal != 1 || state != "OPEN" || events != 2 {
+		t.Fatal("upgrade did not preserve normal lock or audit sampling changes", sampled, normal, state, events, err)
+	}
+}
+
+func TestUpgradeFromElevenLoadsReferenceSampleTypes(t *testing.T) {
+	db, driver := FixtureDB(t, false)
+	ctx := context.Background()
+	if _, err := migrate(ctx, db, driver, 11, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO users(id,username,password_hash,created_at,updated_at) VALUES('kept','kept','fixture-hash','2026-11-05T00:00:00Z','2026-11-05T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	inv, err := Inspect(ctx, db, driver)
+	if err != nil || inv.Version != 11 || inv.Counts["product_lots"] != 0 || inv.Counts["inspection_submissions"] != 0 {
+		t.Fatal("expected schema 0011 with no inspection data", inv, err)
+	}
+	if err = Upgrade(ctx, db, driver, inv.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err = CheckReady(ctx, db, driver); err != nil {
+		t.Fatal(err)
+	}
+	var samples []data.SampleType
+	err = db.Select(&samples, `SELECT id,seq_no,drawing_no,sample_model,sample_spec,sample_size,sample_side FROM sample_types ORDER BY seq_no`)
+	want, readErr := data.ReferenceSampleTypes()
+	if err != nil || readErr != nil || len(samples) != 22 || !reflect.DeepEqual(samples, want) {
+		t.Fatal("upgraded sample catalog does not match the CSV", samples, err, readErr)
+	}
+	var user, hash string
+	if err = db.QueryRow(`SELECT username,password_hash FROM users WHERE id='kept'`).Scan(&user, &hash); err != nil || user != "kept" || hash != "fixture-hash" {
+		t.Fatal("upgrade changed existing account", user, err)
+	}
+	insert := db.Rebind(`INSERT INTO product_lots(id,shared_form_no,sample_identity,sample_identity_key,version,created_by,created_at,sample_type_id,initial_qty) VALUES(?,'UNIQUE-FORM',?,?,1,'kept','2026-11-05T00:00:00Z',?,0)`)
+	if _, err = db.Exec(insert, "lot-1", samples[0].DrawingNo, samples[0].DrawingNo, samples[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(insert, "lot-2", samples[1].DrawingNo, samples[1].DrawingNo, samples[1].ID); err == nil {
+		t.Fatal("schema allowed a duplicate form number across sample types")
+	}
+}
 
 func TestUpgradeFromTenKeepsExistingPermissions(t *testing.T) {
 	db, driver := FixtureDB(t, false)

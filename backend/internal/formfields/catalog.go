@@ -2,6 +2,13 @@ package formfields
 
 import "strings"
 
+const (
+	LegacySchemaVersion    = "2"
+	LegacyTemplateVersion  = "general-1"
+	CurrentSchemaVersion   = "3"
+	CurrentTemplateVersion = "general-2"
+)
+
 type Field struct {
 	Path     string `json:"path"`
 	Label    string `json:"label"`
@@ -17,8 +24,12 @@ type FieldCatalog struct {
 	DefectCategories []Defect `json:"defect_categories"`
 }
 
-func Catalog() FieldCatalog {
-	c := FieldCatalog{SchemaVersion: "2", Surfaces: Surfaces, DefectCategories: DefectGroups}
+func Catalog(version string) FieldCatalog {
+	defects := DefectGroups
+	if version == LegacySchemaVersion {
+		defects = defects[:35]
+	}
+	c := FieldCatalog{SchemaVersion: version, Surfaces: Surfaces, DefectCategories: defects}
 	add := func(path, kind string, nullable, ro bool) {
 		label := labels[path]
 		if label == "" {
@@ -45,7 +56,7 @@ func Catalog() FieldCatalog {
 	}
 	add("lines[].seq", "integer", false, false)
 	add("lines[].remark", "string", true, false)
-	for _, d := range DefectGroups {
+	for _, d := range defects {
 		for _, s := range Surfaces {
 			add("lines[].defects."+d.Code+"."+s, "quantity", true, false)
 			c.Fields[len(c.Fields)-1].Label = d.Label + " / " + SurfaceLabels[s]
@@ -78,9 +89,9 @@ func Catalog() FieldCatalog {
 func ShiftField(order int) Field {
 	return Field{Path: "shift", Label: "班次", Type: "string", Nullable: true, Order: order}
 }
-func Layout() []string {
+func Layout(version string) []string {
 	out := []string{}
-	for _, f := range Catalog().Fields {
+	for _, f := range Catalog(version).Fields {
 		out = append(out, f.Path)
 	}
 	return out

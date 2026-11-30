@@ -1,22 +1,23 @@
 # v2 系统设计
 
-修订日期：2026-11-05。本文是目标系统规格，不以代码、迁移编号或既有部署作为设计依据。业务口径见[需求](requirements.md)，跨模块规则见[公共设计](common-design.md)，字段定义见[字段目录](fields.md)，线上协议见[API](api.md)。
+修订日期为 2026-11-26。业务口径见[需求](requirements.md)，跨模块规则见[公共设计](common-design.md)，字段定义见[字段目录](fields.md)，接口见[API](api.md)。
 
 ## 1. 领域结构
 
 ```mermaid
 erDiagram
+    SAMPLE_TYPE ||--o{ PRODUCT_LOT : identifies
     PRODUCT_LOT ||--o{ OPERATION_GROUP : contains
     OPERATION_GROUP o|--o{ SUBMISSION : groups
     SUBMISSION ||--|{ REVISION : saves
     REVISION ||--o{ REVISION_LINE : contains
     REVISION ||--o{ QUANTITY_CHANGE : explains
     SUBMISSION ||--o{ BUSINESS_EVENT : changes
+    PASS_RATE_TARGET ||--|{ PASS_RATE_TARGET_MEMBER : includes
+    SAMPLE_TYPE ||--o{ PASS_RATE_TARGET_MEMBER : selected_by
 ```
 
-生产批是共同身份；填报组按工序与类型区分；检验单是一检验批次；内容版本是保存历史。没有跨工序检验批次间的连接，也没有在单据内再次划分实物执行段。未归组单据暂时没有填报组，保存和历史有效，归组前不进入分组统计。
-
-同共享号＋完整型号共用一个 product_lot_id，包括正常与抽检记录。独立性在 operation_group 的 inspection_kind、单据身份占用、统计及填报状态体现，不为两种检验复制生产批身份。
+生产批承载一条公共表单号登记，NORMAL 和 SAMPLING 共用 `product_lot_id`。工序组按工序与检验类型承载单据和统计，正常检验使用组状态追踪完成情况。一张检验单对应一个工序检验批次，内容版本记录每次保存。既有未归组单可以读取历史并在核对后归组。
 
 ## 2. 数据模型与约束
 
@@ -25,15 +26,17 @@ erDiagram
 | 列 | 类型/约束 | 作用 |
 |---|---|---|
 | id | TEXT PK | 稳定 ID |
-| shared_form_no | TEXT NOT NULL | 去首尾空白后的共享号 |
-| sample_identity | TEXT NOT NULL | 完整型号文字，保留内部空格和大小写 |
-| sample_identity_key | TEXT NOT NULL | 仅 trim 后的确定性身份键 |
-| sample_raw | TEXT NULL | 创建时参考样品原文，不自动替代各单原文 |
-| sample_project/model/spec/size/side | TEXT NULL | 创建时参考结构化资料，不是单据统计来源 |
-| version | INTEGER NOT NULL | 对象版本，初始 1 |
+| shared_form_no | TEXT NOT NULL UNIQUE | 去首尾空白后的全局登记号 |
+| sample_type_id | FK 到 sample_types | 完整样品类型 ID，正式登记必填 |
+| sample_identity / sample_identity_key | TEXT NOT NULL | 完整图纸原文及原生产批接口兼容字段 |
+| sample_raw / sample_project | TEXT NULL | 管理员可维护的原文和项目 |
+| sample_model/spec/size/side | TEXT NULL | 按目录提供的型号、规格、大小、左右 |
+| initial_qty | BIGINT | 正式登记必填，为第 0 道工序产出片数，范围 0 至 9007199254740991 |
+| initial_qty_locked | INTEGER NOT NULL | 0 为未锁定，首次正常检验有效归组保存置为 1 |
+| version | INTEGER NOT NULL | 登记版本，初始 1，随更正推进 |
 | created_by/created_at | TEXT NOT NULL | 可信创建者及系统时点 |
 
-唯一键 (shared_form_no, sample_identity_key)。接口不进行模糊大小写匹配、去标点、内部空格折叠或由 sample_model 拼接身份。生产批列表对 shared_form_no 做包含匹配，sample_identity 仍按完整身份匹配。重复新建报冲突并给现有 ID，不自动覆盖。日常无生产批改键/合并 API。
+`sample_types` 从完整图纸 CSV 装载，存储稳定 ID、展示序号、图纸原文和可确认的派生字段。表单号冲突由全局唯一索引和事务内核对防止。登记更正保持主键，一次更新即可关联到各类工序组及其有效、取消单据。`sample_type_id` 与 `initial_qty` 在旧生产批可空，用于读取既有资料。正式写入逐次核对登记完整性。
 
 ### 2.2 工序填报组 operation_groups
 
@@ -44,15 +47,16 @@ erDiagram
 | operation_id | FK NOT NULL | inspection_operation 字典 ID |
 | operation_code/operation_label | TEXT NOT NULL | 创建时工序编码/显示快照 |
 | inspection_kind | NORMAL / SAMPLING | 类型隔离 |
-| template_version | TEXT NOT NULL | 组采用的字段/布局版本 |
-| reporting_state | OPEN / CLOSED | 是否允许新增/归组 |
-| batch_mode | EMPTY / WHOLE / SPLIT | 防重占用派生模式 |
+| template_version | TEXT NOT NULL | 创建组时采用的字段和布局版本 |
+| reporting_state | OPEN / CLOSED | 正常检验组的完成状态，抽检组保持开放 |
+| close_kind | AUTO / MANUAL 或空 | 自动或手动关闭时记录来源 |
+| batch_mode | EMPTY / WHOLE / SPLIT | 当前有效单据的批号展示摘要 |
 | version | INTEGER NOT NULL | 并发令牌，初始 1 |
 | created_by/created_at | TEXT NOT NULL | 创建证据 |
 
-唯一键 (product_lot_id, operation_id, inspection_kind)。不存在路线、前序组、计划批次数、可用量字段。字典停用工序后禁止新建该工序组，已有组的补填/取消/历史仍有效。
+唯一键为 `(product_lot_id, operation_id, inspection_kind)`。创建组时要求生产批已完成登记、工序启用及账户权限有效。正常检验按启用工序的 `sort_no`、`code` 排序，以紧邻工序为前序，兼容工序 `GENERAL` 排除在路线外。后序组要求上一道工序组已创建。
 
-组状态变化、单据占用增加/释放推进组 version。纯内容保存不推进组 version。CLOSED 禁止新增及未归组记录绑定，但已有有效单可继续更正、取消。关闭空组合法；关闭不检查资料完整度，也不等待其他工序或类型。重新开放仅影响本组。
+组状态、成员、批号及正常检验数量变化推进组版本。正常组关闭后拒绝新增与归组，已有有效单可按数量规则更正或取消。
 
 ### 2.3 检验单 inspection_submissions
 
@@ -61,7 +65,7 @@ erDiagram
 | id | TEXT PK | 稳定单据 ID |
 | operation_group_id | FK NULL | null 为未归组记录 |
 | inspection_kind | NORMAL / SAMPLING NOT NULL | 创建时由账户决定，之后不可改 |
-| batch_no | TEXT NULL | 空代表整批；非空 trim 后保留大小写 |
+| batch_no | TEXT NULL | 可空、可重复及可更正，非空去首尾空白 |
 | scope | WHOLE / SPLIT | 由 batch_no 派生，不能客户端填写 |
 | state | ACTIVE / CANCELLED | 有效或取消 |
 | version | INTEGER NOT NULL | 所有修改动作推进 |
@@ -72,13 +76,13 @@ erDiagram
 
 无 draft_revision_id、published_at 或待发布状态。内容保存即当前有效内容；是否统计只取决于 ACTIVE 且已归组。创建/取消/绑定等状态用审计回放，不能通过今天的状态推过去。
 
-未归组记录允许更改批号并在保存时绑定；已归组记录的生产批/工序/类型/批号固定。录错按明确取消和重建处理，保留两张单的证据；不做无审计移组或自动合并。
+新单必须归组。既有未归组记录在核对后可通过一次保存绑定工序组、调整批号和补填资料。已归组记录的生产批、工序和检验类型固定，批号可单独更正。归属录错时可取消并重建。登记资料更正沿用相同生产批 ID。
 
 ### 2.4 内容版本 submission_revisions
 
 每次成功新建或 PATCH 形成一条完整版本，含 id、submission_id、revision_no、base_revision_id、template_version、content_schema_version、content_json、saved_by、saved_actor_name、saved_at、reason。revision_no 从 1 连续增加，唯一 (submission_id, revision_no)，base 指向本单上一内容版本。对象取消不生成虚构内容保存版本，但推进 submission.version。
 
-content_json 保存纸面、样品、机台、班次、表头计数、明细、变化和备注的完整规范化快照。常用筛选列（机台/人员/样品五项/检验业务日/计数/完整度）与快照在同事务投影，禁止两套独立修改。正式计数投影只来自 content.counts；不存储独立纸面数量声明或声明原始值列。明细合计和差异是只读核对结果，不回填或覆盖 counts，不由字段本次是否出现改变统计来源。
+`content_json` 保存纸面、样品、机台、班次、表头计数、明细、数量变化和备注。正式保存时快照含当时登记的表单号、类型 ID、图纸原文和样品字段。当前查询联接生产批，投影最新的登记资料，并据此计算依赖样品原文的完整度。正式计数继续来自选定版本的 `content.counts`，明细合计和差异用于核对。
 
 班次使用可空字符串 shift，保留原文与空字符串，缺省和旧快照解码为 null。它随内容版本保存并在详情、列表和历史中返回，无独立数据库列或筛选投影。
 
@@ -86,7 +90,7 @@ content_json 保存纸面、样品、机台、班次、表头计数、明细、�
 
 ### 2.5 明细与数量变化
 
-revision_lines 归属 revision_id，唯一 (revision_id, seq)，含三项可空行计数、105 个可空缺陷格及 remark。存储可采用固定整数列，由同一字段目录生成映射；未知格为 NULL，不能 DEFAULT 0。历史行不能通过覆盖当前行表而丢失。
+revision_lines 归属 revision_id，唯一 (revision_id, seq)，含三项可空行计数、111 个可空缺陷格及 remark。当前修订使用 `general-2` 和字段结构 `3`。历史内容继续引用原字段结构，旧修订的新增缺陷列为 NULL。历史行不能通过覆盖当前行表而丢失。
 
 quantity_changes 归属内容版本，包含 kind、direction、quantity、reason、occurred_date/at 和只读条目 ID。同次数组替换生成新版本条目，旧版保留。统计先选 current_revision_id 后汇总，不累计所有历史条目。
 
@@ -98,21 +102,13 @@ SAMPLING 的 LOSS 由服务端拒绝，无“只在界面禁止”的例外。�
 
 用户的部门资料是独立 department 文本，与计量单位目录无外键关系。禁止将用户所属组织自动写入纸面单位；所有数量按片计，不提供多单位换算或混合单位求和。
 
-## 3. 防重与范围占用
+### 2.7 工序合格率目标
 
-同生产批＋工序＋类型内，整批与分批互斥，具名批号唯一；取消后释放占用，批号可重新使用。
+`pass_rate_targets` 保存稳定 ID、`inspection_kind`、`operation_id`、版本和百分数的整数百分之一值。`pass_rate_target_members` 通过外键关联目标及 `sample_types`，每个目标内的成员唯一。目标表的 `member_key` 保存排序后的类型 ID 数组，并与工序和检验类型组成唯一约束。目标配置、成员和审计同事务写入。
 
-submission_slots 以 (operation_group_id, batch_key) 为主键，submission_id 唯一；batch_key 对整批使用保留的空字符串，对分批使用 trim 后批号。只为 ACTIVE 且已归组单据持有占用；未归组不占，取消释放。
+## 3. 批号和累计范围
 
-| 现有占用 | 新建整批 | 新建同名分批 | 新建其他分批 |
-|---|---|---|---|
-| EMPTY | 允许 | 允许 | 允许 |
-| WHOLE | 整批已存在 | 整批/分批冲突 | 整批/分批冲突 |
-| SPLIT | 整批/分批冲突 | 批号已存在 | 允许 |
-
-组关闭优先拒绝新增，再判断模式和重复。最后一个占用释放后模式 EMPTY；取消历史仍可读，不参与占用或当前统计。模式不能由数量是否为零、是否完整推定。
-
-正常组和抽检组各自持有占用，同生产批同工序可以分别使用相同批号或各有一张整批单。跨工序同名批号无关联。
+批号是单据标签，可空、可重复并可更正。`scope` 按单据批号是否填写派生。组级 `batch_mode` 在无有效单时为 `EMPTY`，有效单都未填批号时为 `WHOLE`，存在具名批号时为 `SPLIT`。组可混填，累计按有效单据 ID 读取当前版本。
 
 ## 4. 状态与写入协议
 
@@ -126,27 +122,27 @@ stateDiagram-v2
 ### 4.1 保存事务
 
 1. 验证请求结构、认证、幂等键及控制字段。
-2. 获取数据库业务写闸门，在事务内读取当前用户状态、只读标记、类型和启用的工序分配。只读账户直接返回 403。其余账户按目标类型与工序权限校验业务写入。
+2. 获取数据库业务写闸门，在事务内读取当前用户状态、只读标记、管理员标记、检验类型和启用的工序分配。登记和目标维护要求非只读管理员，填报按检验类型和工序权限执行。
 3. 查询该用户/键的成功结果；指纹一致则回放，类型变化或权限失效不能回放旧结果。
-4. 读取目标对象，检查 expected_version、取消状态、归组权限、组开放状态及占用。
+4. 读取目标对象和登记，检查 `expected_version`、取消状态、归组权限和登记一致性。新增或归组时还检查工序是否启用及正常组是否开放。
 5. 以当前完整内容为基础递归合并补丁；数组完整替换；校验单位/数值/日期/抽检 LOSS，计算提示和派生字段。
-6. 写入完整内容版本及投影，原子推进当前指针和对象版本；需要时更新占用与组模式/版本。
-7. 新建、绑定正常检验单或修改其已知检验总数时，在同一写事务内按[工序累计数量校验](api.md#721-工序累计数量校验)比较当前表头计数。批量写入的各项依次参与累计。
+6. 写入完整内容版本及投影，原子推进当前指针和对象版本，按有效单据更新组摘要。
+7. 正常检验新建、绑定、更正表头检验总数或合格数时，按初始数量和前序已提交的累计合格数校验，并重算受影响的工序状态。首次正常有效归组保存锁定初始数量。批量项按输入顺序参与累计。[工序累计数量校验](api.md#721-工序累计数量校验)
 8. 追加业务事件与审计，持久化成功响应和幂等指纹，提交事务后返回。
 
-任何失败全部回滚，不能写成“保存已成功但留痕/幂等失败”。对取消单保存拒绝；空内容补丁且没有绑定/批号动作拒绝。显式非空补丁即使值与现状相同仍算一次保存，但原键重试只生成一次。
+失败时内容、工序状态、登记锁定、事件和成功缓存一起回滚。归组或单独修改批号可省略内容补丁。同键同请求的成功重试回放原结果。
 
 ### 4.2 取消与组状态
 
-取消校验单据 version、类型与必填原因，设置 CANCELLED，释放占用，推进单据和必要的组版本，写事件及幂等结果。取消不可普通恢复，新建用新 ID；原键回放成功，新键重复取消报冲突。
+取消校验单据版本、类型与原因，设置 `CANCELLED`，更新组摘要及受影响的正常工序状态。取消或更正造成后序超限时，相关写入整体回滚。
 
-close/reopen 校验组 version、类型与必填原因。关闭后本组可继续补填、更正和取消已有单，本组新增和绑定受限。操作只推进本组的状态及版本。后序正常检验写入时读取前序的当前状态。
+正常检验等表头总数全部已填且累计达到最终目标时自动关闭。首道的最终目标为登记初始数量，后序须等前序关闭且合格数齐全。前序最终产出已知后，少收料的后序组可用 `close` 确认，`reopen` 适用于该类手动确认。人工动作记录组版本及原因。
 
 ### 4.3 数据库并发
 
-用数据库内单行业务写闸门串行化领域写事务，保证双库对整批/分批竞争、历史事件次序和批量冲突的一致语义；SQLite 事务开始即取得写锁，PostgreSQL 锁同一行。不能以进程内互斥代替跨实例数据库锁。锁等待与请求有界，耗尽返回 503，不跳过校验。
+用数据库内单行业务写闸门串行化领域写事务，保证双库对累计上限、历史事件次序和批量回滚的一致语义；SQLite 事务开始即取得写锁，PostgreSQL 锁同一行。不能以进程内互斥代替跨实例数据库锁。锁等待与请求有界，耗尽返回 503，不跳过校验。
 
-唯一约束/外键是最后防线：占用唯一、对象版本条件更新、内容版本归属、组与类型一致、当前指针属于本单。不得仅靠先查后插而不加锁/约束。全局写串行适合目标规模，不承诺多实例线性写扩展。
+数据库唯一约束保护全局表单号、目标成员组合与工序组身份。外键保护完整样品类型引用、内容版本归属和组与类型一致性。首次保存与修改初始数量持同一写闸门，按提交顺序生效。
 
 ## 5. 完整度和校验
 
@@ -176,6 +172,8 @@ inspection_day 从检验日期直接取得，或从检验时点按 Asia/Shanghai
 
 每次查询先在一致读事务中固定集合 S={(submission_id, current_revision_id)}，限定 ACTIVE、已归组、筛选类型与条件。随后分别从 S 聚合计数、明细缺陷及数量变化，再组装结果，禁止三种明细直接相连导致乘倍。
 
+列表和统计使用当前登记筛选或分组，投影覆盖当时保存的样品资料。目标查询将当前有效归组单据按工序、检验类型和完整样品类型归入配置范围，组合将成员记录合并并使用同一表头合计口径。目标查询在同一数据库快照内读取目录、阈值和实际计数。
+
 三项数量及良率的输入固定为选定版本的表头 counts。明细计数仅用于 line_totals/count_differences 核对，表头未知不能以明细替补；仅改 lines 的保存不改变表头计数及其统计结果。缺陷分布继续读取选定版本明细缺陷格，数量变化独立统计，不与三项表头数量相互扣补。
 
 数值单元统一为 value、known_sum、unknown_count、complete：未知存在则 value=null，known_sum 仍显示已知部分；完整时 value=known_sum。计数 unknown_count 按单据计，不按版本或明细行数计。无记录视为空和 0，不能据此计算良率。
@@ -190,11 +188,11 @@ inspection_day 从检验日期直接取得，或从检验时点按 Asia/Shanghai
 
 ### 8.1 事件与重放
 
-业务事件保存全局递增 event_id、事务标识、系统秒精度时间、实体 ID、操作类型、before/after 元数据和当前内容版本指针。生产批、组、新单、保存、绑定、取消、占用模式和组关闭/开放均有事件。单次事务的全部事件作为一个原子边界；历史视图不截取事务中间状态。
+业务事件记录全局递增的 `event_id`、事务标识、系统秒精度时间、实体 ID、操作类型和前后元数据。登记、登记更正、首次锁定、工序组变化和单据状态及保存均有独立事件。同一事务的末事件界定完整提交边界。合格率目标使用共享审计事件。
 
 写闸门保证事务事件提交顺序；事件时间使用服务端统一 UTC，按时间再按事件序号解释，同秒支持固定上界。数据库时钟回退不能破坏顺序，应以持久化最近逻辑事件时点约束。对外 through_event_id 指向最后一个已提交完整事务的末事件，任意中间事件上界拒绝。
 
-查询 as_of 时在一致快照内选择截止时点已提交事件，按序还原实体元数据和当前版本指针；内容从不可变版本读。取消之前的报告保留单据，当时尚未归组的单不能混入当时组统计。后来保存、归组或修改目录不泄露到过去。
+查询 `as_of` 时，在一致快照内按事件上界还原该时点的登记、组和单据状态及版本指针。从不可变的内容版本读取纸面字段和计数，再用同一时点的登记投影样品资料。审计和修订查询可分别查到登记更正及单据保存的前后证据。
 
 ### 8.2 回放范围
 
@@ -208,7 +206,7 @@ inspection_day 从检验日期直接取得，或从检验时点按 Asia/Shanghai
 
 unknown_day_count 定义为满足其他非时间筛选的对象中业务检验日未知的单数，忽略日期区间，不计作区间内记录。state/类型筛选仍适用。避免未知日期被既丢弃又没有提示。
 
-纸面检验人工作量由当前有效单据数量统计；系统账号创建/最近保存归属由单据字段统计；真正“保存动作次数”从审计计算，不把每个历史版本都当新增检验量。工作量接口明确三种口径。
+纸面检验人工作量取当前有效单据，系统账号创建与最近保存归属取单据字段。保存动作次数只统计 `submission` 的 `content_saved` 事件，登记及目标的事件独立留存。
 
 ## 10. 检验单列表导出
 
@@ -220,4 +218,4 @@ unknown_day_count 定义为满足其他非时间筛选的对象中业务检验�
 
 ## 11. 实现验证要求
 
-以需求验收场景为准，另覆盖：SQLite/PostgreSQL 并发占用、双库 NULL 语义、事务失败无半写、幂等权限复查、同秒完整事务边界、字典/账户改名后的历史快照、单位严格校验、抽检 LOSS 拒绝、批量全回滚和分页统计不截断。接口例子和字段目录必须相互一致。本文不包含施工计划、发布进度或清库指令。
+以需求验收场景为准，另覆盖：SQLite/PostgreSQL 并发累计、双库 NULL 语义、事务失败无半写、幂等权限复查、同秒完整事务边界、字典/账户改名后的历史快照、单位严格校验、抽检 LOSS 拒绝、批量全回滚和分页统计不截断。接口例子和字段目录必须相互一致。本文不包含施工计划、发布进度或清库指令。

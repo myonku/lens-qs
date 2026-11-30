@@ -63,6 +63,8 @@ var DefectGroups = []Defect{
 	{"flange_fold", "褶皱/法兰边褶皱"},
 	{"inner_flow_glue", "内挂流/挂流"},
 	{"flange_recess", "法兰边凹痕"},
+	{"cnc_defect", "CNC缺陷"},
+	{"dmc", "DMC"},
 }
 
 // DefectCodes 返回全部缺陷列编码（顺序同 DefectGroups）。

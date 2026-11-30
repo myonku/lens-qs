@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 func TestG2ShutdownWaitsForAcceptedWrite(t *testing.T) {
 	f := newAPI(t)
+	g := f.group(f.lot().ID, f.op("A"), f.token)
 	entered, release := make(chan struct{}), make(chan struct{})
 	listener, e := net.Listen("tcp", "127.0.0.1:0")
 	if e != nil {
@@ -27,7 +29,8 @@ func TestG2ShutdownWaitsForAcceptedWrite(t *testing.T) {
 	}
 	response := make(chan result, 1)
 	go func() {
-		req, e := http.NewRequest("POST", "http://"+listener.Addr().String()+"/api/v2/submissions", strings.NewReader(`{"content":{}}`))
+		body := strings.NewReader(fmt.Sprintf(`{"operation_group_id":%q,"content":{}}`, g.ID))
+		req, e := http.NewRequest("POST", "http://"+listener.Addr().String()+"/api/v2/submissions", body)
 		if e != nil {
 			response <- result{Err: e}
 			return

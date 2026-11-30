@@ -16,7 +16,7 @@ import (
 	"github.com/myonku/lens-qs-api/internal/store"
 )
 
-const parserVersion = "v2-1"
+const parserVersion = "v2-2"
 
 type ParsedResult struct {
 	Raw        *string             `json:"raw"`
@@ -114,8 +114,13 @@ func parseWithDictionary(raw *string, items []dictionary.Item) ParsedResult {
 		}
 		values[field][value] = true
 	}
-	rx := false
+	rx, nonRx := false, false
 	for i := 0; i < len(tokens); {
+		if nonRxAt(tokens, i) {
+			nonRx = true
+			i += 2
+			continue
+		}
 		longest := 0
 		hits := []alias{}
 		for _, a := range aliases {
@@ -142,7 +147,9 @@ func parseWithDictionary(raw *string, items []dictionary.Item) ParsedResult {
 		if longest > 0 {
 			for _, a := range hits {
 				add(a.field, a.code)
-				if strings.Contains(strings.ToUpper(a.code), "RX") {
+				if strings.Contains(" "+NormalizeKey(a.code)+" ", " non rx ") {
+					nonRx = true
+				} else if a.field == "model" && strings.Contains(strings.ToUpper(a.code), "RX") {
 					rx = true
 				}
 			}
@@ -178,6 +185,9 @@ func parseWithDictionary(raw *string, items []dictionary.Item) ParsedResult {
 				}
 			}
 		}
+	} else if nonRx {
+		v := false
+		out.IsRx = &v
 	}
 	if values["class"]["MONOC"] && values["class"]["BINOC"] {
 		values["class"] = map[string]bool{"MONOC_AND_BINOC": true}

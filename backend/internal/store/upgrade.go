@@ -3,10 +3,11 @@ package store
 import (
 	"context"
 	"fmt"
+
 	"github.com/jmoiron/sqlx"
 )
 
-// Upgrade is an explicit, fingerprint-bound, non-destructive upgrade from schema 7 through 10.
+// Upgrade explicitly applies newer structures to a known v7 or later database.
 // No API startup path invokes it. All data and existing checksums are retained.
 func Upgrade(ctx context.Context, db *sqlx.DB, driver, expected string) error {
 	inv, e := Inspect(ctx, db, driver)

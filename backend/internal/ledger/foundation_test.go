@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/jmoiron/sqlx"
+	"github.com/myonku/lens-qs-api/internal/pkg/httpx"
+	"github.com/myonku/lens-qs-api/internal/pkg/id"
 	"github.com/myonku/lens-qs-api/internal/store"
 )
 
@@ -25,7 +27,7 @@ func newFixture(t *testing.T) *fixture {
 	db, _ := store.FixtureDB(t, true)
 	f := &fixture{db: db, t: t}
 	for _, kind := range []string{"NORMAL", "SAMPLING"} {
-		_, e := db.Exec(db.Rebind(`INSERT INTO users(id,username,display_name,password_hash,account_type,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`), kind, kind, "原姓名", "test-hash", kind, "2026-11-05T00:00:00Z", "2026-11-05T00:00:00Z")
+		_, e := db.Exec(db.Rebind(`INSERT INTO users(id,username,display_name,password_hash,account_type,is_admin,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`), kind, kind, "原姓名", "test-hash", kind, store.BoolInt(kind == "NORMAL"), "2026-11-05T00:00:00Z", "2026-11-05T00:00:00Z")
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -38,21 +40,28 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(e)
 	}
 	f.run("NORMAL", func(r *Repository) (Mutation, error) {
-		l, e := r.CreateLot(" QS-001 ", " Model  X ", EmptyContent())
+		l, e := r.saveRegistration("", 0, fixtureRegistration(" QS-001 ", "sample-type-05"))
 		f.lot = l
 		return Mutation{Lot: &l}, e
 	})
 	f.run("NORMAL", func(r *Repository) (Mutation, error) {
-		g, e := r.CreateGroup(f.lot.ID, "op")
+		g, e := r.CreateGroup(f.lot.ID, "op", registrationEcho{})
 		f.normal = g
 		return Mutation{Group: &g}, e
 	})
 	f.run("SAMPLING", func(r *Repository) (Mutation, error) {
-		g, e := r.CreateGroup(f.lot.ID, "op")
+		g, e := r.CreateGroup(f.lot.ID, "op", registrationEcho{})
 		f.sampling = g
 		return Mutation{Group: &g}, e
 	})
 	return f
+}
+func fixtureRegistration(form, sampleType string) registrationInput {
+	return registrationInput{registrationEcho: registrationEcho{
+		SharedFormNo: httpx.Optional[string]{Set: true, Value: &form},
+		SampleTypeID: httpx.Optional[string]{Set: true, Value: &sampleType},
+		SampleRaw:    httpx.Optional[string]{Set: true, Value: ptr("  原始 型号  ")},
+	}, InitialQty: json.RawMessage("1000")}
 }
 func (f *fixture) run(actor string, fn func(*Repository) (Mutation, error)) Mutation {
 	f.t.Helper()
@@ -67,6 +76,31 @@ func (f *fixture) save(in SaveInput) Detail {
 	f.t.Helper()
 	return f.run("NORMAL", func(r *Repository) (Mutation, error) { d, e := r.Save(in); return Mutation{Details: []Detail{d}}, e }).Details[0]
 }
+func (f *fixture) legacySubmission(raw string) Detail {
+	f.t.Helper()
+	return f.run("NORMAL", func(r *Repository) (Mutation, error) {
+		w := r.w
+		s := Submission{ID: id.New(), CurrentRevisionID: id.New(), Scope: "WHOLE", Kind: "NORMAL", State: "ACTIVE", Version: 1,
+			CreatedBy: w.Actor.ID, CreatedAt: w.Time, LastSavedBy: w.Actor.ID, LastSavedAt: w.Time}
+		c, err := Merge(EmptyContent(), []byte(raw), s.Kind)
+		if err != nil {
+			return Mutation{}, err
+		}
+		d, issues, err := Derive(c, false, snapshotNow(w.Time))
+		if err != nil {
+			return Mutation{}, err
+		}
+		if _, err = w.NamedExecContext(w.Context, `INSERT INTO inspection_submissions(id,scope,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at)
+			VALUES(:id,:scope,:inspection_kind,:state,:version,:current_revision_id,:created_by,:created_at,:last_saved_by,:last_saved_at)`, s); err != nil {
+			return Mutation{}, err
+		}
+		rev := Revision{ID: s.CurrentRevisionID, SubmissionID: s.ID, No: 1, Template: "general-1", Schema: "2", Content: c, SavedBy: w.Actor.ID, SavedName: w.Actor.Name, SavedAt: w.Time}
+		if err = r.insertRevision(rev, d); err != nil {
+			return Mutation{}, err
+		}
+		return Mutation{Details: []Detail{{Submission: s, Revision: rev, Derived: d, Issues: issues}}}, w.Event("content_saved", "submission", s.ID, nil, s, nil)
+	}).Details[0]
+}
 func count(t *testing.T, db *sqlx.DB, table string) int {
 	t.Helper()
 	var n int
@@ -80,7 +114,7 @@ const paper = `{"paper_unit_text":"片","sample_raw":"  原始 型号  ","paper_
 
 func TestG1IndependentGroupsHeaderAndLoss(t *testing.T) {
 	f := newFixture(t)
-	if f.normal.LotID != f.sampling.LotID || f.lot.SampleIdentity != "Model  X" {
+	if f.normal.LotID != f.sampling.LotID || f.lot.SharedFormNo != "QS-001" || f.lot.SampleIdentity != "S1 - MD - R - VID2 - MONOC & BINOC" {
 		t.Fatal("identity semantics")
 	}
 	d := f.save(SaveInput{GroupID: &f.normal.ID, Patch: []byte(paper)})
@@ -109,7 +143,7 @@ func TestG1IndependentGroupsHeaderAndLoss(t *testing.T) {
 		t.Fatal("sampling LOSS wrote")
 	}
 	// The database itself rejects a current pointer to another submission's revision.
-	other := f.save(SaveInput{Patch: []byte(`{"remark":"ungrouped"}`)})
+	other := f.legacySubmission(`{"remark":"ungrouped"}`)
 	tx, _ := f.db.Beginx()
 	_, e = tx.Exec(tx.Rebind(`UPDATE inspection_submissions SET current_revision_id=? WHERE id=?`), other.Revision.ID, d.Submission.ID)
 	if e == nil {
@@ -121,34 +155,29 @@ func TestG1IndependentGroupsHeaderAndLoss(t *testing.T) {
 		t.Fatal("cross-submission pointer accepted")
 	}
 }
-func TestG1BindCloseCorrectCancelAndReuse(t *testing.T) {
+func TestG1BindAutoCloseCorrectCancelAndReuse(t *testing.T) {
 	f := newFixture(t)
-	d := f.save(SaveInput{Patch: []byte(`{"remark":"first"}`)})
-	f.save(SaveInput{ID: d.Submission.ID, ExpectedVersion: 1, Patch: []byte(`{"sample_raw":"second"}`)})
+	d := f.legacySubmission(`{"remark":"first"}`)
 	if count(t, f.db, "submission_slots") != 0 {
 		t.Fatal("ungrouped occupancy")
 	}
-	d = f.save(SaveInput{ID: d.Submission.ID, ExpectedVersion: 2, GroupID: &f.normal.ID, Patch: []byte(`{}`)})
-	if count(t, f.db, "submission_slots") != 1 {
-		t.Fatal("binding")
+	d = f.save(SaveInput{ID: d.Submission.ID, ExpectedVersion: 1, GroupID: &f.normal.ID, Patch: []byte(`{"counts":{"total_qty":1000}}`)})
+	var group Group
+	if err := f.db.Get(&group, f.db.Rebind(`SELECT * FROM operation_groups WHERE id=?`), f.normal.ID); err != nil || group.CloseKind != "AUTO" {
+		t.Fatal("binding did not close the group", group, err)
 	}
-	f.run("NORMAL", func(r *Repository) (Mutation, error) {
-		g, e := r.GroupState(f.normal.ID, 2, true, "结束")
-		return Mutation{Group: &g}, e
-	})
-	d = f.save(SaveInput{ID: d.Submission.ID, ExpectedVersion: 3, Patch: []byte(`{"counts":{"total_qty":0}}`)})
+	d = f.save(SaveInput{ID: d.Submission.ID, ExpectedVersion: 2, Patch: []byte(`{"remark":"correct closed submission"}`)})
 	versions := count(t, f.db, "submission_revisions")
 	f.run("NORMAL", func(r *Repository) (Mutation, error) {
-		_, e := r.Cancel(d.Submission.ID, 4, "录错")
+		_, e := r.Cancel(d.Submission.ID, 3, "录错")
 		return Mutation{}, e
 	})
 	if count(t, f.db, "submission_slots") != 0 || count(t, f.db, "submission_revisions") != versions {
 		t.Fatal("cancel generated revision or kept occupancy")
 	}
-	f.run("NORMAL", func(r *Repository) (Mutation, error) {
-		g, e := r.GroupState(f.normal.ID, 4, false, "继续")
-		return Mutation{Group: &g}, e
-	})
+	if err := f.db.Get(&group, f.db.Rebind(`SELECT * FROM operation_groups WHERE id=?`), f.normal.ID); err != nil || group.State != "OPEN" {
+		t.Fatal("cancel did not reopen the group", group, err)
+	}
 	f.save(SaveInput{GroupID: &f.normal.ID, Patch: []byte(`{}`)})
 }
 func TestG1AtomicRetryBoundaryClockAndRollback(t *testing.T) {
@@ -206,7 +235,7 @@ func TestG1AtomicRetryBoundaryClockAndRollback(t *testing.T) {
 		t.Fatal(lastTime)
 	}
 }
-func TestG1ConcurrentOccupancyAndBatchRollback(t *testing.T) {
+func TestG1ConcurrentDuplicateBatchesAndBatchRollback(t *testing.T) {
 	f := newFixture(t)
 	var wg sync.WaitGroup
 	errs := make(chan error, 2)
@@ -229,15 +258,23 @@ func TestG1ConcurrentOccupancyAndBatchRollback(t *testing.T) {
 			success++
 		}
 	}
-	if success != 1 || count(t, f.db, "submission_slots") != 1 {
+	if success != 2 || count(t, f.db, "submission_slots") != 0 {
 		t.Fatal("race", success)
 	}
+	other := f.run("NORMAL", func(r *Repository) (Mutation, error) {
+		lot, err := r.saveRegistration("", 0, fixtureRegistration("QS-002", "sample-type-05"))
+		if err != nil {
+			return Mutation{}, err
+		}
+		group, err := r.CreateGroup(lot.ID, "op", registrationEcho{})
+		return Mutation{Group: &group}, err
+	}).Group
 	before := count(t, f.db, "inspection_submissions")
 	_, _, e := Write(context.Background(), f.db, Request{ActorID: "NORMAL", Key: "batch", Method: "POST", Path: "internal"}, nil, func(r *Repository) (Mutation, error) {
-		if _, e := r.Save(SaveInput{Patch: []byte(`{}`)}); e != nil {
+		if _, e := r.Save(SaveInput{GroupID: &other.ID, Patch: []byte(`{}`)}); e != nil {
 			return Mutation{}, e
 		}
-		_, e := r.Save(SaveInput{GroupID: &f.normal.ID, Patch: []byte(`{}`)})
+		_, e := r.Save(SaveInput{GroupID: &f.normal.ID, Patch: []byte(`{"counts":{"total_qty":1001}}`)})
 		return Mutation{}, e
 	})
 	if e == nil || count(t, f.db, "inspection_submissions") != before {
@@ -300,9 +337,9 @@ func TestG1AuthorizationBeforeRetryAndVersionConflict(t *testing.T) {
 		}
 	}
 	// Same-body successful retry must still reject a now-disabled account.
-	req := Request{ActorID: "NORMAL", Key: "auth-retry", Method: "POST", Path: "internal"}
+	req := Request{ActorID: "NORMAL", Key: "auth-retry", Method: "PATCH", Path: "internal"}
 	_, _, e := Write(context.Background(), f.db, req, nil, func(r *Repository) (Mutation, error) {
-		_, e := r.Save(SaveInput{Patch: []byte(`{}`)})
+		_, e := r.Save(SaveInput{ID: d.Submission.ID, ExpectedVersion: 1, Patch: []byte(`{"remark":"saved"}`)})
 		return Mutation{}, e
 	})
 	if e != nil {
@@ -317,43 +354,40 @@ func TestG1AuthorizationBeforeRetryAndVersionConflict(t *testing.T) {
 	}
 }
 
-func TestG1IdentityAndSlotMatrix(t *testing.T) {
+func TestG1IdentityAndOptionalBatchLabels(t *testing.T) {
 	f := newFixture(t)
-	// Exact trim-only identity distinguishes case and internal spaces.
+	// The form number is case-sensitive and unique across sample types.
 	f.run("NORMAL", func(r *Repository) (Mutation, error) {
-		l, e := r.CreateLot("QS-001", "model  X", EmptyContent())
+		l, e := r.saveRegistration("", 0, fixtureRegistration("qs-001", "sample-type-06"))
 		if e == nil && l.ID == f.lot.ID {
 			t.Fatal("case merged")
 		}
 		return Mutation{Lot: &l}, e
 	})
 	_, _, e := Write(context.Background(), f.db, Request{ActorID: "NORMAL", Key: "duplicate-lot", Method: "POST", Path: "internal"}, nil, func(r *Repository) (Mutation, error) {
-		_, e := r.CreateLot("QS-001", "Model  X", EmptyContent())
+		_, e := r.saveRegistration("", 0, fixtureRegistration(" QS-001 ", "sample-type-06"))
 		return Mutation{}, e
 	})
 	if e == nil {
 		t.Fatal("duplicate identity replaced")
 	}
 	batch := " c "
-	first := f.save(SaveInput{GroupID: &f.normal.ID, BatchNo: &batch, Patch: []byte(`{}`)})
+	first := f.save(SaveInput{GroupID: &f.normal.ID, BatchNo: &batch, Patch: []byte(`{"counts":{"total_qty":900}}`)})
 	if first.Submission.BatchNo == nil || *first.Submission.BatchNo != "c" {
 		t.Fatal("batch trim")
 	}
-	for i, in := range []SaveInput{{GroupID: &f.normal.ID, BatchNo: ptr("c"), Patch: []byte(`{}`)}, {GroupID: &f.normal.ID, Patch: []byte(`{}`)}} {
-		_, _, e = Write(context.Background(), f.db, Request{ActorID: "NORMAL", Key: fmt.Sprint("slot-conflict", i), Method: "POST", Path: "internal"}, nil, func(r *Repository) (Mutation, error) { _, e := r.Save(in); return Mutation{}, e })
-		if e == nil {
-			t.Fatal("duplicate/scope conflict accepted")
-		}
+	f.save(SaveInput{GroupID: &f.normal.ID, BatchNo: ptr("c"), Patch: []byte(`{"counts":{"total_qty":0}}`)})
+	f.save(SaveInput{GroupID: &f.normal.ID, Patch: []byte(`{"counts":{"total_qty":0}}`)})
+	changed := f.save(SaveInput{ID: first.Submission.ID, ExpectedVersion: 1, BatchSet: true, BatchNo: nil})
+	if changed.Submission.BatchNo != nil || changed.Submission.Scope != "WHOLE" {
+		t.Fatal("grouped batch label could not be cleared", changed)
 	}
 	f.run("SAMPLING", func(r *Repository) (Mutation, error) {
 		d, e := r.Save(SaveInput{GroupID: &f.sampling.ID, BatchNo: ptr("c"), Patch: []byte(`{}`)})
 		return Mutation{Details: []Detail{d}}, e
 	})
-	f.run("NORMAL", func(r *Repository) (Mutation, error) {
-		g, e := r.GroupState(f.normal.ID, 2, true, "结束")
-		return Mutation{Group: &g}, e
-	})
-	unassigned := f.save(SaveInput{Patch: []byte(`{}`)})
+	f.save(SaveInput{ID: first.Submission.ID, ExpectedVersion: 2, Patch: []byte(`{"counts":{"total_qty":1000}}`)})
+	unassigned := f.legacySubmission(`{}`)
 	for i, in := range []SaveInput{{GroupID: &f.normal.ID, BatchNo: ptr("new"), Patch: []byte(`{}`)}, {ID: unassigned.Submission.ID, ExpectedVersion: 1, GroupID: &f.normal.ID, BatchNo: ptr("new"), BatchSet: true, Patch: []byte(`{}`)}} {
 		_, _, e = Write(context.Background(), f.db, Request{ActorID: "NORMAL", Key: fmt.Sprint("closed", i), Method: "POST", Path: "internal"}, nil, func(r *Repository) (Mutation, error) { _, e := r.Save(in); return Mutation{}, e })
 		if e == nil {
@@ -364,7 +398,7 @@ func TestG1IdentityAndSlotMatrix(t *testing.T) {
 
 func TestG1WhitespaceEmptyPatchRejected(t *testing.T) {
 	f := newFixture(t)
-	d := f.save(SaveInput{Patch: []byte(`{}`)})
+	d := f.save(SaveInput{GroupID: &f.normal.ID, Patch: []byte(`{}`)})
 	_, _, e := Write(context.Background(), f.db, Request{ActorID: "NORMAL", Key: "empty", Method: "PATCH", Path: "internal"}, nil, func(r *Repository) (Mutation, error) {
 		_, e := r.Save(SaveInput{ID: d.Submission.ID, ExpectedVersion: 1, Patch: []byte("  { \n }  ")})
 		return Mutation{}, e

@@ -19,8 +19,15 @@ type HTTP struct{ DB *sqlx.DB }
 
 func Register(g *gin.RouterGroup, db *sqlx.DB) {
 	h := HTTP{db}
-	g.GET("/product-lots", h.lots)
-	g.POST("/product-lots", h.createLot)
+	g.GET("/form-registrations", func(c *gin.Context) { h.lots(c, true) })
+	g.POST("/form-registrations", h.createRegistration)
+	g.PATCH("/form-registrations/:id", h.updateRegistration)
+	g.GET("/dict/sample-types", h.sampleTypes)
+	g.GET("/pass-rate-targets", h.passRateTargets)
+	g.POST("/pass-rate-targets", h.createPassRateTarget)
+	g.PATCH("/pass-rate-targets/:id", h.updatePassRateTarget)
+	g.GET("/product-lots", func(c *gin.Context) { h.lots(c, false) })
+	g.POST("/product-lots", h.createRegistration)
 	g.GET("/product-lots/:id", h.lot)
 	g.GET("/product-lots/:id/operation-groups", h.groups)
 	g.POST("/product-lots/:id/operation-groups", h.createGroup)
@@ -76,11 +83,11 @@ func kindAllowed(kind *string, r *Repository) error {
 	}
 	return nil
 }
-func (h HTTP) write(c *gin.Context, raw []byte, status int, fn func(*Repository) (Mutation, error), project func(Mutation) any) {
+func (h HTTP) write(c *gin.Context, raw []byte, status int, scope writeScope, fn func(*Repository) (Mutation, error), project func(Mutation) any) {
 	if !query(c) {
 		return
 	}
-	m, replay, e := Write(c.Request.Context(), h.DB, Request{ActorID: middleware.CurrentUserID(c), Key: c.GetHeader("X-Idempotency-Key"), Method: c.Request.Method, Path: c.Request.URL.Path, Raw: raw, SuccessStatus: status}, nil, fn)
+	m, replay, e := Write(c.Request.Context(), h.DB, Request{ActorID: middleware.CurrentUserID(c), Key: c.GetHeader("X-Idempotency-Key"), Method: c.Request.Method, Path: c.Request.URL.Path, Raw: raw, SuccessStatus: status, Scope: scope}, nil, fn)
 	if e != nil {
 		httpx.Fail(c, store.StorageError(e))
 		return
@@ -104,33 +111,9 @@ func (h HTTP) read(c *gin.Context, fn func(context.Context, store.Reader, store.
 	httpx.OK(c, result)
 }
 func snapshotTime(s store.Snapshot) time.Time { t, _ := time.Parse(time.RFC3339, s.AsofTime); return t }
-func (h HTTP) createLot(c *gin.Context) {
-	var in struct {
-		Shared   string  `json:"shared_form_no"`
-		Identity string  `json:"sample_identity"`
-		Raw      *string `json:"sample_raw"`
-		Project  *string `json:"sample_project"`
-		Model    *string `json:"sample_model"`
-		Spec     *string `json:"sample_spec"`
-		Size     *string `json:"sample_size"`
-		Side     *string `json:"sample_side"`
-	}
-	raw, e := body(c, &in)
-	if e != nil {
-		httpx.Fail(c, e)
-		return
-	}
-	if strings.TrimSpace(in.Shared) == "" || strings.TrimSpace(in.Identity) == "" {
-		httpx.Fail(c, httpx.BadRequest("生产批身份必填"))
-		return
-	}
-	h.write(c, raw, 201, func(r *Repository) (Mutation, error) {
-		l, e := r.CreateLot(in.Shared, in.Identity, Content{SampleRaw: in.Raw, SampleProject: in.Project, SampleModel: in.Model, SampleSpec: in.Spec, SampleSize: in.Size, SampleSide: in.Side})
-		return Mutation{Lot: &l}, e
-	}, func(m Mutation) any { return m.Lot })
-}
 func (h HTTP) createGroup(c *gin.Context) {
 	var in struct {
+		registrationEcho
 		Operation string          `json:"operation_id"`
 		Kind      json.RawMessage `json:"inspection_kind"`
 	}
@@ -152,16 +135,17 @@ func (h HTTP) createGroup(c *gin.Context) {
 		}
 		kind = &s
 	}
-	h.write(c, raw, 201, func(r *Repository) (Mutation, error) {
+	h.write(c, raw, 201, inspectionWrite, func(r *Repository) (Mutation, error) {
 		if e := kindAllowed(kind, r); e != nil {
 			return Mutation{}, e
 		}
-		g, e := r.CreateGroup(c.Param("id"), in.Operation)
+		g, e := r.CreateGroup(c.Param("id"), in.Operation, in.registrationEcho)
 		return Mutation{Group: &g}, e
 	}, func(m Mutation) any { return m.Group })
 }
 
 type newSubmission struct {
+	registrationEcho
 	Group   *string         `json:"operation_group_id"`
 	Kind    json.RawMessage `json:"inspection_kind"`
 	Batch   *string         `json:"batch_no"`
@@ -183,7 +167,7 @@ func (in newSubmission) save(r *Repository) (Detail, error) {
 	if len(in.Content) == 0 {
 		return Detail{}, httpx.BadRequest("content 必填")
 	}
-	return r.Save(SaveInput{GroupID: in.Group, BatchNo: in.Batch, BatchSet: true, Patch: in.Content})
+	return r.Save(SaveInput{GroupID: in.Group, BatchNo: in.Batch, BatchSet: true, Patch: in.Content, Registration: in.registrationEcho})
 }
 func (h HTTP) createSubmission(c *gin.Context) {
 	var in newSubmission
@@ -192,7 +176,7 @@ func (h HTTP) createSubmission(c *gin.Context) {
 		httpx.Fail(c, e)
 		return
 	}
-	h.write(c, raw, 201, func(r *Repository) (Mutation, error) { d, e := in.save(r); return Mutation{Details: []Detail{d}}, e }, func(m Mutation) any { return m.Details[0] })
+	h.write(c, raw, 201, inspectionWrite, func(r *Repository) (Mutation, error) { d, e := in.save(r); return Mutation{Details: []Detail{d}}, e }, func(m Mutation) any { return m.Details[0] })
 }
 func (h HTTP) batch(c *gin.Context) {
 	var in struct {
@@ -207,7 +191,7 @@ func (h HTTP) batch(c *gin.Context) {
 		httpx.Fail(c, httpx.BadRequest("items 必须 1–100 项"))
 		return
 	}
-	h.write(c, raw, 201, func(r *Repository) (Mutation, error) {
+	h.write(c, raw, 201, inspectionWrite, func(r *Repository) (Mutation, error) {
 		m := Mutation{Details: []Detail{}}
 		for i, item := range in.Items {
 			d, e := item.save(r)
@@ -231,6 +215,7 @@ func (h HTTP) batch(c *gin.Context) {
 }
 func (h HTTP) save(c *gin.Context) {
 	var in struct {
+		registrationEcho
 		Expected int64                  `json:"expected_version"`
 		Patch    json.RawMessage        `json:"patch"`
 		Reason   *string                `json:"reason"`
@@ -242,8 +227,8 @@ func (h HTTP) save(c *gin.Context) {
 		httpx.Fail(c, e)
 		return
 	}
-	h.write(c, raw, 200, func(r *Repository) (Mutation, error) {
-		d, e := r.Save(SaveInput{ID: c.Param("id"), ExpectedVersion: in.Expected, GroupID: in.Group.Value, GroupSet: in.Group.Set, BatchNo: in.Batch.Value, BatchSet: in.Batch.Set, Patch: in.Patch, Reason: in.Reason})
+	h.write(c, raw, 200, inspectionWrite, func(r *Repository) (Mutation, error) {
+		d, e := r.Save(SaveInput{ID: c.Param("id"), ExpectedVersion: in.Expected, GroupID: in.Group.Value, GroupSet: in.Group.Set, BatchNo: in.Batch.Value, BatchSet: in.Batch.Set, Patch: in.Patch, Reason: in.Reason, Registration: in.registrationEcho})
 		return Mutation{Details: []Detail{d}}, e
 	}, func(m Mutation) any { return m.Details[0] })
 }
@@ -264,12 +249,12 @@ func (h HTTP) cancel(c *gin.Context) {
 		httpx.Fail(c, httpx.BadRequest("原因必填"))
 		return
 	}
-	h.write(c, raw, 200, func(r *Repository) (Mutation, error) {
+	h.write(c, raw, 200, inspectionWrite, func(r *Repository) (Mutation, error) {
 		s, e := r.Cancel(c.Param("id"), in.Expected, in.Reason)
 		if e != nil {
 			return Mutation{}, e
 		}
-		ds, e := details(r.w.Context, r.w, []Submission{s}, snapshotNow(r.w.Time))
+		ds, e := details(r.w.Context, r.w, []Submission{s}, snapshotNow(r.w.Time), nil)
 		return Mutation{Details: ds}, e
 	}, func(m Mutation) any { return m.Details[0] })
 }
@@ -285,7 +270,7 @@ func (h HTTP) groupState(c *gin.Context) {
 		httpx.Fail(c, httpx.BadRequest("原因必填"))
 		return
 	}
-	h.write(c, raw, 200, func(r *Repository) (Mutation, error) {
+	h.write(c, raw, 200, inspectionWrite, func(r *Repository) (Mutation, error) {
 		g, e := r.GroupState(c.Param("id"), in.Expected, strings.HasSuffix(c.Request.URL.Path, "/close"), in.Reason)
 		if e != nil {
 			return Mutation{}, e
@@ -299,11 +284,15 @@ func (h HTTP) lot(c *gin.Context) {
 		return
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
-		return readOne[ProductLot](ctx, q, `SELECT * FROM product_lots WHERE id=?`, c.Param("id"))
+		return getLot(ctx, q, c.Param("id"))
 	})
 }
-func (h HTTP) lots(c *gin.Context) {
-	if !query(c, "page", "page_size", "shared_form_no", "sample_identity", "keyword") {
+func (h HTTP) lots(c *gin.Context, registeredOnly bool) {
+	params := []string{"page", "page_size", "shared_form_no", "keyword"}
+	if !registeredOnly {
+		params = append(params, "sample_identity")
+	}
+	if !query(c, params...) {
 		return
 	}
 	page, size, e := httpx.Pagination(c)
@@ -314,26 +303,34 @@ func (h HTTP) lots(c *gin.Context) {
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
 		where := " WHERE 1=1"
 		args := []any{}
+		if registeredOnly {
+			where += " AND p.sample_type_id IS NOT NULL AND p.initial_qty IS NOT NULL"
+		}
 		if c.Request.URL.Query().Has("sample_identity") {
-			where += " AND sample_identity=?"
+			where += " AND p.sample_identity=?"
 			args = append(args, strings.TrimSpace(c.Query("sample_identity")))
 		}
 		if formNo := strings.TrimSpace(c.Query("shared_form_no")); formNo != "" {
-			where += " AND shared_form_no LIKE ? ESCAPE '!'"
+			where += " AND p.shared_form_no LIKE ? ESCAPE '!'"
 			args = append(args, contains(formNo))
 		}
 		if c.Request.URL.Query().Has("keyword") {
-			where += " AND (shared_form_no LIKE ? ESCAPE '!' OR sample_identity LIKE ? ESCAPE '!' OR sample_raw LIKE ? ESCAPE '!')"
-			k := contains(c.Query("keyword"))
-			args = append(args, k, k, k)
+			keyword := contains(c.Query("keyword"))
+			if registeredOnly {
+				where += " AND p.shared_form_no LIKE ? ESCAPE '!'"
+				args = append(args, keyword)
+			} else {
+				where += " AND (p.shared_form_no LIKE ? ESCAPE '!' OR p.sample_identity LIKE ? ESCAPE '!' OR p.sample_raw LIKE ? ESCAPE '!')"
+				args = append(args, keyword, keyword, keyword)
+			}
 		}
 		var n int
-		if e := q.GetContext(ctx, &n, q.Rebind(`SELECT COUNT(*) FROM product_lots`+where), args...); e != nil {
+		if e := q.GetContext(ctx, &n, q.Rebind(`SELECT COUNT(*) FROM product_lots p`+where), args...); e != nil {
 			return nil, e
 		}
 		out := []ProductLot{}
 		args = append(args, size, (page-1)*size)
-		e := q.SelectContext(ctx, &out, q.Rebind(`SELECT * FROM product_lots`+where+` ORDER BY created_at DESC,id DESC LIMIT ? OFFSET ?`), args...)
+		e := q.SelectContext(ctx, &out, q.Rebind(`SELECT `+lotColumns+lotTable+where+` ORDER BY p.created_at DESC,p.id DESC LIMIT ? OFFSET ?`), args...)
 		return httpx.NewPage(out, n, page, size), e
 	})
 }
@@ -355,7 +352,7 @@ func (h HTTP) groups(c *gin.Context) {
 		return
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
-		if _, e := readOne[ProductLot](ctx, q, `SELECT * FROM product_lots WHERE id=?`, c.Param("id")); e != nil {
+		if _, e := getLot(ctx, q, c.Param("id")); e != nil {
 			return nil, e
 		}
 		var rows []struct {
@@ -365,7 +362,7 @@ func (h HTTP) groups(c *gin.Context) {
 			Cancelled  int `db:"cancelled"`
 			Incomplete int `db:"incomplete"`
 		}
-		sqlQuery := `SELECT g.*,COALESCE(progress.registered,0) registered,COALESCE(progress.active,0) active,COALESCE(progress.cancelled,0) cancelled,COALESCE(progress.incomplete,0) incomplete FROM operation_groups g LEFT JOIN (SELECT s.operation_group_id,COUNT(*) registered,SUM(CASE WHEN s.state='ACTIVE' THEN 1 ELSE 0 END) active,SUM(CASE WHEN s.state='CANCELLED' THEN 1 ELSE 0 END) cancelled,SUM(CASE WHEN s.state='ACTIVE' AND r.is_complete=0 THEN 1 ELSE 0 END) incomplete FROM inspection_submissions s JOIN submission_revisions r ON r.id=s.current_revision_id WHERE s.operation_group_id IN (SELECT id FROM operation_groups WHERE product_lot_id=?) GROUP BY s.operation_group_id) progress ON progress.operation_group_id=g.id WHERE g.product_lot_id=?`
+		sqlQuery := `SELECT g.*,COALESCE(progress.registered,0) registered,COALESCE(progress.active,0) active,COALESCE(progress.cancelled,0) cancelled,COALESCE(progress.incomplete,0) incomplete FROM operation_groups g LEFT JOIN (SELECT s.operation_group_id,COUNT(*) registered,SUM(CASE WHEN s.state='ACTIVE' THEN 1 ELSE 0 END) active,SUM(CASE WHEN s.state='CANCELLED' THEN 1 ELSE 0 END) cancelled,SUM(CASE WHEN s.state='ACTIVE' AND ` + currentCompletenessSQL + `=0 THEN 1 ELSE 0 END) incomplete` + joined + ` WHERE g.product_lot_id=? GROUP BY s.operation_group_id) progress ON progress.operation_group_id=g.id WHERE g.product_lot_id=?`
 		args := []any{c.Param("id"), c.Param("id")}
 		if kind != "ALL" {
 			sqlQuery += ` AND g.inspection_kind=?`
@@ -404,7 +401,7 @@ func (h HTTP) submission(c *gin.Context) {
 		if e != nil {
 			return nil, e
 		}
-		ds, e := details(ctx, q, []Submission{sub}, snapshotTime(s))
+		ds, e := details(ctx, q, []Submission{sub}, snapshotTime(s), nil)
 		if e != nil {
 			return nil, e
 		}

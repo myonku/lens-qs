@@ -5,6 +5,13 @@ import (
 	"testing"
 )
 
+func TestNonRxCompleteDrawing(t *testing.T) {
+	got := Parse("S2 - MD - L-SINGLET NON-RX-MONOC", nil)
+	if got.IsRx || got.Model != "SINGLET" || got.Side != "L" || got.Class != "MONOC" || len(got.Unknown) != 0 {
+		t.Fatal("NON-RX drawing was not recognized correctly", got)
+	}
+}
+
 // 用例来源：docs/requirements.md §4.2.2 / §4.2.3 与表单照片中的手写串。
 func TestParse(t *testing.T) {
 	cases := []struct {

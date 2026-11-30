@@ -49,8 +49,8 @@ func TestG1ContentRules(t *testing.T) {
 		t.Fatal(d, e)
 	}
 	full, e := Merge(EmptyContent(), []byte(`{"lines":[{"seq":1,"defects":{"prick":{"concave":0}}}]}`), "NORMAL")
-	if e != nil || len(full.Lines[0].Defects) != 35 || full.Lines[0].Defects["prick"].Concave == nil || full.Lines[0].Defects["scratch"].Both != nil {
-		t.Fatal("105 unknown cells", e)
+	if e != nil || len(full.Lines[0].Defects) != 37 || full.Lines[0].Defects["prick"].Concave == nil || full.Lines[0].Defects["scratch"].Both != nil {
+		t.Fatal("111 unknown cells", e)
 	}
 }
 func TestG1CountsComparabilityAndOverflow(t *testing.T) {

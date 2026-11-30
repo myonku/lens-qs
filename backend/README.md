@@ -1,18 +1,18 @@
 # 后端工程：本机开发与联调
 
-当前后端数据库结构版本为 0011，默认在 Windows 本机运行，日常使用 SQLite，仅作开发测试。业务依据为[需求](../docs/requirements.md)、[设计](../docs/design.md)、[公共设计](../docs/common-design.md)、[字段](../docs/fields.md)与[API](../docs/api.md)。重建和本机装配已经完成，历史节点及验证证据入口见[项目历史](../docs/history.md)。真实域内前端联调及正式部署参数留待后续确定。
+当前后端数据库结构版本为 `0013`，本机开发使用 SQLite。业务依据为[需求](../docs/requirements.md)、[设计](../docs/design.md)、[公共设计](../docs/common-design.md)、[字段](../docs/fields.md)与[API](../docs/api.md)。正式实例使用 PostgreSQL 16，其版本、入口及运维方法见[部署说明](../docs/deployment.md)。
 
 ## 接口范围
 
 公开 `/`、`/healthz`、`POST /api/v2/auth/login`。其余接口均位于 `/api/v2` 且要求登录。用户管理仅管理员可用。所有账户写台账都须满足只读标记和 NORMAL/SAMPLING 类型约束。
 
-已接回生产批/工序组、单据新建/PATCH/绑定/取消/批量新建、详情/列表/内容历史/diff、统计维度/计数/缺陷/数量变化/两种工作量、生产批历史报告、工序范围报告及审计查询。共享能力包含认证/用户、字典、只读单位、字段/模板、图号分页/原子导入、样品 parse/confirm/只读 cache。端点、默认筛选、状态码及响应结构以 API 契约为准。
+`/form-registrations` 提供两类检验共用的登记，`/dict/sample-types` 提供完整图纸类型，`/pass-rate-targets` 提供分检验类型的工序目标与实际值。登记和目标写入由启用且非只读的管理员执行。正式填报以工序组 ID 关联已完成登记的生产批。列表、详情、XLSX 导出、统计和报告均按接口契约读取登记及相应的单据版本。[API 契约](../docs/api.md)
 
-旧 draft/publish、POST units 和未版本化业务别名返回 404。Excel/CSV、打印/PDF、历史检验台账导入仍为低优先级后续能力，参考图号导入不能用来导入历史检验单。
+共享接口覆盖认证、账户、字典、只读单位、字段模板、一般图号导入及样品辅助解析。检验单支持历史、差异及审计查询。CSV、打印和历史检验台账导入仍列为后续能力。
 
 ## 本机启动与前端联调
 
-日常在 `backend` 目录运行，本机 `.env` 配置 `APP_ENV=dev`、`APP_ADDR=:8080`、`DB_DRIVER=sqlite`、`DB_DSN=./data/lens.db`。已有 0007 至 0010 本机库须按下文显式升级至 0011，使用原有账户密码登录。
+日常在 `backend` 目录运行，本机 `.env` 可配置 `APP_ENV=dev`、`APP_ADDR=:8080`、`DB_DRIVER=sqlite` 和 `DB_DSN=./data/lens.db`。本轮功能验收采用独立 SQLite 数据库。可用 `go run ./cmd/migrate -status` 查阅已有库版本，空业务的 0011 测试库按下文显式升级。
 
 ```powershell
 cd D:\Pr\lens-qs\backend
@@ -39,7 +39,7 @@ go run ./cmd/createuser -username <login> -password <chosen-password> -admin
 
 ## 工序映射表与启动同步
 
-工序清单维护在 [`data/inspection_operations.csv`](data/inspection_operations.csv)，当前包含现场 13 道工序，按 `sort_no` 排序。新增工序只需追加行并重启后端，无需改代码或执行 seed。默认路径为 `./data/inspection_operations.csv`，可通过 `OPERATION_CATALOG_FILE` 指定其他文件；相对路径以进程工作目录为准，部署时须一并携带此文件。
+工序清单维护在 [`data/inspection_operations.csv`](data/inspection_operations.csv)。当前按 `sort_no` 和 `code` 依次启用一次加硬、PhCh旋涂变色、二次加硬、ARC镀膜、DMC+CNC+LOGO、OQC+包装。目录中其余工序设为停用并保留历史 ID。新增工序只需追加行并重启后端，无需改代码或执行 seed。默认路径为 `./data/inspection_operations.csv`，可通过 `OPERATION_CATALOG_FILE` 指定其他文件。相对路径以进程工作目录为准，部署时须一并携带此文件。
 
 CSV 使用 UTF-8（支持 BOM），固定表头 `code,label,sort_no,active`。`code` 是非空且唯一的稳定编码，`label` 是非空显示名称，`sort_no` 是整数，`active` 只接受 `true/false`。已有编码不能为改名而修改，请修改 label；ID 首次插入时自动生成，相同 code 重启后保留原 ID 和元数据。历史工序组名称快照保持原值。
 
@@ -85,7 +85,7 @@ go run ./cmd/migrate -status
 
 输出驱动、无凭据目标位置、迁移、表名、数量、配置冲突、数据摘要与目标指纹，不输出密码哈希或 DSN。SQLite 状态连接使用 mode=ro，不创建缺失数据库或改变源库 journal 模式。
 
-已知完整 `0006` 使用显式测试数据重建，已知 `0007` 至 `0010` 使用非破坏性升级，最终均为 `0011`。早期版本、未知/缺损结构、迁移名称冲突、部门悬空引用、冲突工序配置和非法人工元数据拒绝。`0001～0007` 原文件不改写；首次引入旧迁移摘要的 provenance 明确为名称/结构基线，不宣称过去验证过文件哈希。0006 重建中的结构转换、账号/配置保全及维护回执同事务提交。
+已知完整的 `0006` 测试库使用显式重建，`0007` 至 `0012` 可使用结构升级路径。`0013` 在隔离开发库验证装配与结构升级，部署实例的数据迁移留待后续评估。早期版本、未知或缺损结构、迁移名称冲突及非法关联会拒绝维护。历史迁移文件和校验依据继续保存。
 
 SQLite 先停写，生成并重新打开一致备份，核对数据摘要：
 
@@ -94,7 +94,7 @@ New-Item -ItemType Directory -Force backups | Out-Null
 go run ./cmd/backup -out backups/before.db -receipt backups/verified.json
 # 使用 status 输出的当前指纹，不要复用其他目标的指纹。
 go run ./cmd/migrate -rebuild-test-data -target-fingerprint <fingerprint> -verified-backup backups/verified.json
-# 已知 0007 至 0010 改用下列命令
+# 空业务测试库使用下列升级命令
 go run ./cmd/migrate -upgrade -target-fingerprint <fingerprint> -verified-backup backups/verified.json
 ```
 
@@ -110,7 +110,11 @@ PostgreSQL 使用匹配服务端版本的 `pg_dump --format=custom` 做一致备
 
 0011 新增填报只读标记 `is_read_only`。现有账户默认 `false`，继续按原权限填报。
 
+0012 新增公共登记的全局表单号索引、完整类型引用、初始数量及锁定状态，并增加工序目标和组合成员表。迁移使用 `data/reference_drawings.csv` 装载 18 项完整图纸，清空旧填报契约的幂等缓存。`cmd/seed` 仍补齐一般参考图号和共享字典。已有业务库若存在历史重号，唯一约束会使结构升级整体回滚，留待业务核对。
+
 重建/升级失败整体回滚；回退依赖停写时的完整备份及匹配的旧程序/配置，不提供有损 down 迁移。开发验证包含恢复后重开服务并复验历史报告。新版本产生真实资料后，不得用切换前备份直接覆盖。
+
+`0013` 增加工序关闭来源、六个可空缺陷列及四项完整图纸，当前字段结构为 `3`。升级时释放仅由抽检触发的旧初始数量锁，并将已关闭的旧抽检组恢复到可填报状态，变更写入审计。
 
 ## 当前结构的测试数据重置
 
@@ -119,7 +123,7 @@ go run ./cmd/reset-testdata  # 只读预览
 go run ./cmd/reset-testdata -confirm-test-data -target-fingerprint <preview-fingerprint>
 ```
 
-必须先停写和备份。仅接受匹配的 `0011`，清检验业务/领域事件、会话、领域幂等及自动缓存，保留账号、目录、模板、人工确认和共享审计。不会清除人工缓存或改密码。
+先停写和备份。重置仅接受当前 `0013` 结构，清除生产批登记、检验业务及其领域事件、会话、写入幂等及自动缓存，保留账号、目录、目标配置、模板、人工确认和共享审计。
 
 ## 核心实现边界
 
@@ -128,6 +132,7 @@ go run ./cmd/reset-testdata -confirm-test-data -target-fingerprint <preview-fing
 - `store.BeginWrite / WriteTx.Event / Commit`：数据库写闸门、当前账号复查、持久逻辑时钟、事务末事件及同事务审计。
 - `store.ReadView / Reader / Snapshot / Boundary`：一致读与完整事务上界；`ledger.Filter` 统一列表、统计及范围报告筛选，详情按页批量读取，历史报告按原子事件边界重放。
 - `field_schemas / form_templates`：持久不可变版本定义；每份保存版本与创建工序/操作者证据绑定。普通接口没有改写历史版本或模板的入口。
+- `ledger` 登记与目标维护复用写闸门、幂等和审计。首次有效单据保存与登记锁定同事务提交，目标实际值在一致读中按工序、检验类型及图纸成员汇总。
 
 ## 本机全量验证（默认路径）
 
@@ -152,6 +157,8 @@ go build ./...
 ```
 
 CI 在 Linux 运行两库全包 race 测试、vet、build。未配置 PostgreSQL 时，备份恢复专用案例明确 skip；不能把 SQLite 结果写成双库结果。既有本机及 Linux 验证环境、性能结果和验收映射见[阶段归档](../archive/2026-11-06/README.md)；远端 Actions 状态不冒充本地执行证据。
+
+独立 SQLite 装配、升级、真实 HTTP 流程和回归结果见[登记与目标验收记录](../docs/form-registration-verification.md)。
 
 ## 可选 Linux/容器交付复验
 

@@ -93,22 +93,30 @@ func TestOperationCSVValidation(t *testing.T) {
 func TestBundledOperations(t *testing.T) {
 	db, driver := store.FixtureDB(t, true)
 	s := NewStore(db, driver)
-	if n, err := s.SyncOperationsFile(context.Background(), "../../data/inspection_operations.csv"); err != nil || n != 13 {
+	if n, err := s.SyncOperationsFile(context.Background(), "../../data/inspection_operations.csv"); err != nil || n != 14 {
 		t.Fatalf("bundled sync: %d %v", n, err)
 	}
 	items, err := s.ListItems(context.Background(), CategoryInspectionOp, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"一次加硬", "一次固化", "一次清洗", "PhCh旋涂变色", "紫外线保护", "二次加硬", "二次固化", "ARC镀膜", "DMC打码", "CNC裁型", "Logo打标", "二次清洗", "OQC+包装"}
+	want := []string{"一次加硬", "PhCh旋涂变色", "二次加硬", "ARC镀膜", "DMC+CNC+LOGO", "OQC+包装"}
+	if len(items) != len(want) {
+		t.Fatal("unexpected enabled operation count", len(items))
+	}
 	for i, label := range want {
 		if items[i].Label != label {
 			t.Fatalf("position %d: got %q want %q", i, items[i].Label, label)
 		}
 		templates, err := store.Templates(context.Background(), db, items[i].ID)
-		if err != nil || len(templates) != 1 {
+		if err != nil || len(templates) != 1 || templates[0].Schema != "3" {
 			t.Fatalf("missing template: %q %v", label, err)
 		}
+	}
+	var disabled int
+	if err := db.Get(&disabled, `SELECT COUNT(*) FROM dict_items WHERE category='inspection_operation' AND active=0
+		AND code IN ('一次固化','一次清洗','紫外线保护','二次固化','DMC打码','CNC裁型','Logo打标','二次清洗')`); err != nil || disabled != 8 {
+		t.Fatal("disabled operations must keep their identities", disabled, err)
 	}
 }
 

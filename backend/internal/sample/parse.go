@@ -88,6 +88,10 @@ func Tokenize(raw string) []string {
 	return tokens
 }
 
+func nonRxAt(tokens []string, i int) bool {
+	return i+1 < len(tokens) && strings.EqualFold(tokens[i], "NON") && strings.EqualFold(tokens[i+1], "RX")
+}
+
 // Parse 解析原始串。secondPass 为字典补充的"code → 字段"映射（可为 nil）。
 //
 // extra 形如 map[字段名][]取值，字段名取 "project"/"model"/"spec"/"size"/"side"/"class"。
@@ -102,7 +106,12 @@ func Parse(raw string, extra map[string][]string) Parsed {
 	unknown := make([]string, 0, 4)
 	classMonoc, classBinoc := false, false
 
-	for _, tok := range out.Tokens {
+	for i := 0; i < len(out.Tokens); i++ {
+		if nonRxAt(out.Tokens, i) {
+			i++
+			continue
+		}
+		tok := out.Tokens[i]
 		key := strings.ToLower(strings.TrimSpace(tok))
 		if key == "" {
 			continue
@@ -134,6 +143,10 @@ func Parse(raw string, extra map[string][]string) Parsed {
 			out.IsRx = true
 			if out.Model != "" && !strings.HasSuffix(strings.ToUpper(out.Model), "RX") {
 				out.Model = strings.TrimSpace(out.Model) + " Rx"
+			}
+		case key == "singlet":
+			if out.Model == "" {
+				out.Model = "SINGLET"
 			}
 		case modelRe.MatchString(tok):
 			m := modelRe.FindStringSubmatch(tok)

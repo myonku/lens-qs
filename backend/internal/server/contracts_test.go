@@ -31,6 +31,7 @@ func TestG2ClockRollbackAndHistoricalLabels(t *testing.T) {
 	path := fmt.Sprintf("/reports/product-lots/%s?as_of=%s&through_event_id=%d", lot.ID, url.QueryEscape(s.At), s.Through)
 	f.call("PATCH", "/dict/items/"+op, `{"label":"新工序名","active":false}`, 200)
 	f.call("PATCH", "/users/"+f.uid, `{"display_name":"后来改名"}`, 200)
+	requireReason(t, f.call("POST", "/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{}}`, g.ID), 422), "inactive_operation")
 	f.call("PATCH", "/submissions/"+d.Submission.ID, `{"expected_version":1,"patch":{"remark":"更正"}}`, 200)
 	after := f.call("GET", path, "", 200)
 	if string(after.Data) != string(before.Data) {
@@ -85,7 +86,7 @@ func TestG2StatsNullPartitionsAndActions(t *testing.T) {
 	gs := f.group(lot.ID, op, f.sampling)
 	a := f.save(g.ID, "a", `{"counts":{"total_qty":10,"qualified_qty":11}}`)
 	f.save(g.ID, "b", `{"counts":{"total_qty":100,"qualified_qty":90}}`)
-	unassigned := f.save("", "a", `{"counts":{"total_qty":999,"qualified_qty":999}}`)
+	unassigned := f.legacySubmission(f.uid, "a", `{"counts":{"total_qty":999,"qualified_qty":999}}`)
 	var summary struct {
 		Total struct {
 			Count  int      `json:"submission_count"`
@@ -142,7 +143,7 @@ func TestG2StatsNullPartitionsAndActions(t *testing.T) {
 	f.call("GET", "/stats/summary?paper_unit_text="+url.QueryEscape("一厂"), "", 422)
 	var d ledger.Detail
 	decode(t, f.call("GET", "/submissions/"+unassigned.Submission.ID, "", 200).Data, &d)
-	if d.Revision.Content.SampleRaw != nil {
-		t.Fatal("binding copied lot reference sample")
+	if d.Revision.Content.SampleRaw == nil || *d.Revision.Content.SampleRaw != *lot.SampleRaw {
+		t.Fatal("binding did not use registration sample data")
 	}
 }

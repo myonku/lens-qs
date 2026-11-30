@@ -65,7 +65,7 @@ func Inspect(ctx context.Context, db *sqlx.DB, driver string) (Inventory, error)
 	if e != nil {
 		return out, e
 	}
-	for _, name := range []string{"users", "dict_items", "units", "sample_drawings", "sample_parse_cache", "product_lots", "operation_groups", "inspection_submissions", "sessions", "v2_idempotency_requests"} {
+	for _, name := range []string{"users", "dict_items", "units", "sample_drawings", "sample_types", "sample_parse_cache", "product_lots", "operation_groups", "inspection_submissions", "pass_rate_targets", "sessions", "v2_idempotency_requests"} {
 		for _, t := range out.Tables {
 			if t == name {
 				var n int

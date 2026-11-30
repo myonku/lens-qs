@@ -47,13 +47,15 @@ func Build(d Deps) *gin.Engine {
 		var allowed []string
 		// New business handlers own their complete endpoint-specific whitelist.
 		path := c.FullPath()
-		for _, prefix := range []string{"/api/v2/product-lots", "/api/v2/operation-groups", "/api/v2/submissions", "/api/v2/stats/", "/api/v2/reports/", "/api/v2/audit-logs", "/api/v2/sample/", "/api/v2/dict/drawings"} {
+		for _, prefix := range []string{"/api/v2/form-registrations", "/api/v2/pass-rate-targets", "/api/v2/product-lots", "/api/v2/operation-groups", "/api/v2/submissions", "/api/v2/stats/", "/api/v2/reports/", "/api/v2/audit-logs", "/api/v2/sample/", "/api/v2/dict/drawings"} {
 			if strings.HasPrefix(path, prefix) {
 				c.Next()
 				return
 			}
 		}
 		switch c.FullPath() {
+		case "/api/v2/form-fields":
+			allowed = []string{"schema_version"}
 		case "/api/v2/users":
 			if c.Request.Method == "GET" {
 				allowed = []string{"page", "page_size", "keyword"}
@@ -101,11 +103,16 @@ func Build(d Deps) *gin.Engine {
 	authH.RegisterAuthed(authed)
 	dictionaryhttp.New(d.Dict).Register(authed)
 	authed.GET("/form-fields", func(c *gin.Context) {
-		if e := httpx.Query(c); e != nil {
+		if e := httpx.Query(c, "schema_version"); e != nil {
 			httpx.Fail(c, e)
 			return
 		}
-		catalog, e := store.ReadCatalog(c.Request.Context(), d.UserStore.DB(), "2")
+		version := c.DefaultQuery("schema_version", formfields.CurrentSchemaVersion)
+		if version != formfields.CurrentSchemaVersion && version != formfields.LegacySchemaVersion {
+			httpx.Fail(c, httpx.BadRequest("非法 schema_version"))
+			return
+		}
+		catalog, e := store.ReadCatalog(c.Request.Context(), d.UserStore.DB(), version)
 		if e != nil {
 			httpx.Fail(c, e)
 			return

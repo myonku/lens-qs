@@ -8,7 +8,8 @@ import (
 
 func TestG2QuantityChangeEvidenceIDs(t *testing.T) {
 	f := newAPI(t)
-	body := `{"content":{"quantity_changes":[{"kind":"OTHER","direction":"UNKNOWN","quantity":null,"reason":"same"},{"kind":"OTHER","direction":"UNKNOWN","quantity":null,"reason":"same"}]}}`
+	g := f.group(f.lot().ID, f.op("A"), f.token)
+	body := fmt.Sprintf(`{"operation_group_id":%q,"content":{"quantity_changes":[{"kind":"OTHER","direction":"UNKNOWN","quantity":null,"reason":"same"},{"kind":"OTHER","direction":"UNKNOWN","quantity":null,"reason":"same"}]}}`, g.ID)
 	first := f.request("POST", "/api/v2/submissions", body, f.token, "change-evidence", 201)
 	var out struct {
 		Submission struct {

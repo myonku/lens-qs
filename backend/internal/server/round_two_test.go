@@ -30,10 +30,13 @@ func TestSubmissionExportAndShift(t *testing.T) {
 	f := newAPI(t)
 	lot := f.lot()
 	a := f.group(lot.ID, f.op("A"), f.token)
-	b := f.group(lot.ID, f.op("B"), f.token)
+	b := f.group(lot.ID, f.op("DMC+CNC+LOGO"), f.token)
 	saved := f.save(a.ID, "1", `{"shift":"  夜班 / 特别  ","remark":"旧单据备注","paper_inspected_date":"2026-11-05","counts":{"total_qty":10,"qualified_qty":7,"defect_qty":3},"lines":[{"seq":1,"remark":"明细备注","defects":{"prick":{"concave":2,"convex":1},"scratch":{"convex":0}}},{"seq":2,"defects":{"prick":{"both":1}}}]}`)
 	f.save(a.ID, "2", `{"paper_inspected_at":"2026-11-06T09:30:00+08:00","counts":{"total_qty":15,"qualified_qty":8,"defect_qty":7},"lines":[{"seq":1,"defects":{"prick":{"convex":5},"scratch":{"both":2}}}]}`)
-	f.save(b.ID, "1", `{"counts":{"total_qty":9}}`)
+	combined := f.save(b.ID, "1", `{"counts":{"total_qty":9},"lines":[{"seq":1,"defects":{"cnc_defect":{"concave":2,"convex":0,"both":3},"dmc":{"both":0}}}]}`)
+	if combined.Revision.Schema != formfields.CurrentSchemaVersion || *combined.Revision.Content.Lines[0].Defects["cnc_defect"].Both != 3 {
+		t.Fatal("new defect surfaces were not saved", combined.Revision)
+	}
 	var current ledger.Detail
 	decode(t, f.call("GET", "/submissions/"+saved.Submission.ID, "", 200).Data, &current)
 	if current.Revision.Content.Shift == nil || *current.Revision.Content.Shift != "  夜班 / 特别  " {
@@ -135,6 +138,21 @@ func TestSubmissionExportAndShift(t *testing.T) {
 	checkCell(book, b.OperationLabel, "H5", "")
 	checkCell(book, b.OperationLabel, "F5", "")
 	checkCell(book, b.OperationLabel, "D5", "")
+	for label, want := range map[string]string{"CNC缺陷": "5", "DMC": "0"} {
+		col, err := excelize.ColumnNumberToName(slices.Index(wantHeaders, label) + 1)
+		if err != nil {
+			t.Fatal(label, err)
+		}
+		checkCell(book, b.OperationLabel, col+"4", label)
+		checkCell(book, b.OperationLabel, col+"2", want)
+		checkCell(book, b.OperationLabel, col+"5", want)
+		checkCell(book, a.OperationLabel, col+"2", "")
+	}
+	var defects struct{ Defects []ledger.DefectResult }
+	decode(t, f.call("GET", "/stats/defects?operation_id="+b.OperationID, "", 200).Data, &defects)
+	if len(defects.Defects) != 37 || defects.Defects[35].Surfaces["concave"].KnownSum != 2 || defects.Defects[35].Surfaces["both"].KnownSum != 3 || defects.Defects[36].Surfaces["concave"].UnknownCount != 1 {
+		t.Fatal("new defects did not aggregate by surface", defects.Defects)
+	}
 	pagedQuery := "operation_id=" + a.OperationID + "&page=2&page_size=1"
 	var page ledger.ListResult
 	decode(t, f.call("GET", "/submissions?"+pagedQuery, "", 200).Data, &page)
@@ -213,6 +231,16 @@ func decode(t *testing.T, raw []byte, dst any) {
 }
 func (f *apiFixture) request(method, path, body, token, key string, status int) apiResponse {
 	f.t.Helper()
+	w := f.serve(method, path, body, token, key)
+	if w.Code != status {
+		f.t.Fatalf("%s %s: got %d want %d: %s", method, path, w.Code, status, w.Body)
+	}
+	var r apiResponse
+	decode(f.t, w.Body.Bytes(), &r)
+	r.Replay = w.Header().Get("X-Idempotent-Replay") == "true"
+	return r
+}
+func (f *apiFixture) serve(method, path, body, token, key string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -225,13 +253,7 @@ func (f *apiFixture) request(method, path, body, token, key string, status int) 
 	}
 	w := httptest.NewRecorder()
 	f.r.ServeHTTP(w, req)
-	if w.Code != status {
-		f.t.Fatalf("%s %s: got %d want %d: %s", method, path, w.Code, status, w.Body)
-	}
-	var r apiResponse
-	decode(f.t, w.Body.Bytes(), &r)
-	r.Replay = w.Header().Get("X-Idempotent-Replay") == "true"
-	return r
+	return w
 }
 func (f *apiFixture) call(method, path, body string, status int) apiResponse {
 	f.n++
@@ -239,7 +261,7 @@ func (f *apiFixture) call(method, path, body string, status int) apiResponse {
 }
 func (f *apiFixture) lot() ledger.ProductLot {
 	var lot ledger.ProductLot
-	decode(f.t, f.call("POST", "/product-lots", `{"shared_form_no":" QS-001 ","sample_identity":" Model  X ","sample_raw":"  reference  "}`, 201).Data, &lot)
+	decode(f.t, f.call("POST", "/product-lots", `{"shared_form_no":" QS-001 ","sample_type_id":"sample-type-05","initial_qty":1000000,"sample_raw":"  原文  ","sample_project":"M2"}`, 201).Data, &lot)
 	return lot
 }
 
@@ -283,8 +305,8 @@ func TestUserOperationPermissions(t *testing.T) {
 	staff("POST", "/submissions/"+other.Submission.ID+"/cancel", `{"expected_version":1,"reason":"forbidden"}`, 403)
 	staff("POST", "/submissions/batch", fmt.Sprintf(`{"items":[%s,%s]}`, create(groupB.ID), create(groupA.ID)), 403)
 
-	var draft ledger.Detail
-	decode(t, staff("POST", "/submissions", `{"content":{}}`, 201).Data, &draft)
+	staff("POST", "/submissions", `{"content":{}}`, 422)
+	draft := f.legacySubmission(user.ID, "", `{}`)
 	staff("PATCH", "/submissions/"+draft.Submission.ID, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, groupB.ID), 403)
 	f.call("PATCH", "/users/"+user.ID, fmt.Sprintf(`{"operation_ids":[%q,"missing"]}`, a), 422)
 	staff("GET", "/auth/me", "", 200)
@@ -300,7 +322,7 @@ func TestUserOperationPermissions(t *testing.T) {
 	staff("GET", "/auth/me", "", 401)
 	token = login()
 	staff("PATCH", "/submissions/"+own.Submission.ID, `{"expected_version":2,"patch":{"remark":"forbidden"}}`, 403)
-	staff("POST", "/submissions", `{"content":{}}`, 403)
+	staff("POST", "/submissions", create(groupA.ID), 403)
 }
 func (f *apiFixture) op(code string) string {
 	var d dictionary.Item
@@ -315,11 +337,7 @@ func (f *apiFixture) group(lot, op, token string) ledger.Group {
 }
 func (f *apiFixture) save(group, batch, content string) ledger.Detail {
 	var d ledger.Detail
-	g := "null"
-	if group != "" {
-		g = fmt.Sprintf("%q", group)
-	}
-	decode(f.t, f.call("POST", "/submissions", fmt.Sprintf(`{"operation_group_id":%s,"batch_no":%q,"content":%s}`, g, batch, content), 201).Data, &d)
+	decode(f.t, f.call("POST", "/submissions", fmt.Sprintf(`{"operation_group_id":%q,"batch_no":%q,"content":%s}`, group, batch, content), 201).Data, &d)
 	return d
 }
 
@@ -329,17 +347,18 @@ func TestG2WriteLifecycleAndContracts(t *testing.T) {
 	f := newAPI(t)
 	lot := f.lot()
 	a, b := f.op("A"), f.op("B")
-	gb := f.group(lot.ID, b, f.token)
 	ga := f.group(lot.ID, a, f.token)
+	gb := f.group(lot.ID, b, f.token)
 	gs := f.group(lot.ID, a, f.sampling)
 	if ga.LotID != gs.LotID {
 		t.Fatal("types duplicated lot")
 	}
+	f.save(ga.ID, "early", `{"counts":{"total_qty":100,"qualified_qty":100}}`)
 	d := f.save(gb.ID, "same", record)
 	if d.Revision.Content.SampleRaw == nil || *d.Revision.Content.SampleRaw != "  原文  " || *d.Derived.PassRate != 96 {
 		t.Fatal(d)
 	}
-	f.call("POST", "/product-lots", `{"shared_form_no":"QS-001","sample_identity":"Model  X"}`, 409)
+	f.call("POST", "/product-lots", `{"shared_form_no":"QS-001","sample_type_id":"sample-type-06","initial_qty":100}`, 409)
 	f.call("POST", "/product-lots/"+lot.ID+"/operation-groups", fmt.Sprintf(`{"operation_id":%q}`, a), 409)
 	body := fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"a","content":%s}`, ga.ID, record)
 	original := f.request("POST", "/api/v2/submissions", body, f.token, "retry-original", 201)
@@ -350,8 +369,8 @@ func TestG2WriteLifecycleAndContracts(t *testing.T) {
 		t.Fatal("replay changed")
 	}
 	f.request("POST", "/api/v2/submissions", body+" ", f.token, "retry-original", 409)
-	f.call("POST", "/submissions", body, 409)
-	f.call("POST", "/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{}}`, ga.ID), 409)
+	f.call("POST", "/submissions", body, 201)
+	f.call("POST", "/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{}}`, ga.ID), 201)
 	f.request("PATCH", "/api/v2/submissions/"+originalDetail.Submission.ID, `{"expected_version":1,"patch":{"remark":"cross"}}`, f.sampling, "cross", 403)
 	f.call("PATCH", "/submissions/"+d.Submission.ID, `{"expected_version":1,"patch":{"lines":[]}}`, 200)
 	f.call("PATCH", "/submissions/"+d.Submission.ID, `{"expected_version":1,"patch":{"remark":"stale"}}`, 409)
@@ -371,13 +390,12 @@ func TestG2WriteLifecycleAndContracts(t *testing.T) {
 	f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":%s}`, gs.ID, record), f.sampling, "sampling-loss", 422)
 	var sampled ledger.Detail
 	decode(t, f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"a","content":{}}`, gs.ID), f.sampling, "sampling-a", 201).Data, &sampled)
-	unassigned := f.save("", "u", `{"sample_raw":"independent"}`)
+	unassigned := f.legacySubmission(f.uid, "u", `{"sample_raw":"independent"}`)
 	f.call("PATCH", "/submissions/"+unassigned.Submission.ID, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, ga.ID), 200)
 	var current ledger.GroupDetail
 	decode(t, f.call("GET", "/operation-groups/"+ga.ID, "", 200).Data, &current)
-	f.call("POST", "/operation-groups/"+ga.ID+"/close", fmt.Sprintf(`{"expected_version":%d,"reason":"结束"}`, current.Group.Version), 200)
-	f.call("POST", "/submissions", fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"new","content":{}}`, ga.ID), 409)
-	f.call("PATCH", "/submissions/"+originalDetail.Submission.ID, `{"expected_version":1,"patch":{"remark":"closed correction"}}`, 200)
+	requireReason(t, f.call("POST", "/operation-groups/"+ga.ID+"/close", fmt.Sprintf(`{"expected_version":%d,"reason":"结束"}`, current.Group.Version), 409), "manual_short_close_requires_predecessor")
+	f.call("PATCH", "/submissions/"+originalDetail.Submission.ID, `{"expected_version":1,"batch_no":"corrected","patch":{"remark":"corrected"}}`, 200)
 	f.call("POST", "/submissions/"+originalDetail.Submission.ID+"/cancel", `{"expected_version":2,"reason":"录错"}`, 200)
 	var cancelled ledger.Detail
 	decode(t, f.call("GET", "/submissions/"+originalDetail.Submission.ID, "", 200).Data, &cancelled)
@@ -385,19 +403,16 @@ func TestG2WriteLifecycleAndContracts(t *testing.T) {
 		t.Fatal(cancelled)
 	}
 	f.call("POST", "/submissions/"+originalDetail.Submission.ID+"/cancel", `{"expected_version":3,"reason":"重复"}`, 409)
-	var gd ledger.GroupDetail
-	decode(t, f.call("GET", "/operation-groups/"+ga.ID, "", 200).Data, &gd)
-	f.call("POST", "/operation-groups/"+ga.ID+"/reopen", fmt.Sprintf(`{"expected_version":%d,"reason":"继续"}`, gd.Group.Version), 200)
 	f.save(ga.ID, "a", `{}`)
 	var n int
 	f.db.Get(&n, `SELECT COUNT(*) FROM inspection_submissions`)
 	before := n
-	f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"batch_no":"rollback","content":{}},{"operation_group_id":%q,"batch_no":"rollback","content":{}}]}`, ga.ID, ga.ID), 409)
+	f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"batch_no":"rollback","content":{}},{"operation_group_id":%q,"batch_no":"rollback","content":{"counts":{"total_qty":1000001}}}]}`, ga.ID, ga.ID), 422)
 	f.db.Get(&n, `SELECT COUNT(*) FROM inspection_submissions`)
 	if n != before {
 		t.Fatal("batch partially committed")
 	}
-	f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"batch_no":"batch1","content":{}},{"operation_group_id":%q,"batch_no":"batch2","content":{}}]}`, ga.ID, ga.ID), 201)
+	f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"batch_no":"batch1","content":{}},{"operation_group_id":%q,"batch_no":"batch1","content":{}}]}`, ga.ID, ga.ID), 201)
 	for _, p := range []string{"/submissions/x/draft", "/submissions/x/publish", "/units"} {
 		f.call("POST", p, `{}`, 404)
 	}
@@ -408,8 +423,8 @@ func TestG2QueriesStatisticsAndHistory(t *testing.T) {
 	op := f.op("A")
 	g := f.group(lot.ID, op, f.token)
 	d := f.save(g.ID, "a", record)
-	unknown := f.save(g.ID, "b", `{"sample_raw":"unparsed","sample_project":null,"counts":{"total_qty":0,"qualified_qty":0}}`)
-	for _, suffix := range []string{"paper_inspector=" + url.QueryEscape("纸面甲"), "paper_submitter=" + url.QueryEscape("送检甲"), "paper_machine_operator=" + url.QueryEscape("操机甲"), "paper_handover_by=" + url.QueryEscape("交接甲"), "sample_project=M2", "machine_no=M01", "keyword=" + url.QueryEscape("原文"), "created_by=" + f.uid + "&batch_no=a", "last_saved_by=" + f.uid + "&batch_no=a", "from=2026-11-05&to=2026-11-05", "scope=SPLIT&batch_no=a"} {
+	unknown := f.save(g.ID, "b", `{"counts":{"total_qty":0,"qualified_qty":0}}`)
+	for _, suffix := range []string{"paper_inspector=" + url.QueryEscape("纸面甲"), "paper_submitter=" + url.QueryEscape("送检甲"), "paper_machine_operator=" + url.QueryEscape("操机甲"), "paper_handover_by=" + url.QueryEscape("交接甲"), "sample_project=M2&batch_no=a", "machine_no=M01", "keyword=" + url.QueryEscape("原文") + "&batch_no=a", "created_by=" + f.uid + "&batch_no=a", "last_saved_by=" + f.uid + "&batch_no=a", "from=2026-11-05&to=2026-11-05", "scope=SPLIT&batch_no=a"} {
 		var l struct {
 			Items []ledger.Detail `json:"items"`
 			Total int             `json:"total"`
@@ -419,7 +434,7 @@ func TestG2QueriesStatisticsAndHistory(t *testing.T) {
 			t.Fatal(suffix, l)
 		}
 	}
-	for _, suffix := range []string{"unassigned=true", "incomplete=false&batch_no=b", "sample_project_missing=false&batch_no=b"} {
+	for _, suffix := range []string{"unassigned=true", "incomplete=false&batch_no=b", "sample_project_missing=true&batch_no=b"} {
 		var l struct {
 			Total int `json:"total"`
 		}
@@ -456,7 +471,7 @@ func TestG2QueriesStatisticsAndHistory(t *testing.T) {
 		} `json:"defects"`
 	}
 	decode(t, f.call("GET", "/stats/defects", "", 200).Data, &defects)
-	if len(defects.Defects) != 35 || defects.Defects[0].Surfaces["concave"].Known != 2 || defects.Defects[0].Surfaces["concave"].Unknown != 1 {
+	if len(defects.Defects) != 37 || defects.Defects[0].Surfaces["concave"].Known != 2 || defects.Defects[0].Surfaces["concave"].Unknown != 1 {
 		t.Fatal(defects)
 	}
 	var changes struct {
@@ -493,7 +508,9 @@ func TestG2QueriesStatisticsAndHistory(t *testing.T) {
 	}
 	f.call("GET", "/reports/product-lots/"+lot.ID+"?as_of=2000-01-01T00:00:00Z", "", 422)
 	var intermediate int64
-	f.db.Get(&intermediate, `SELECT MIN(event_id) FROM business_events WHERE action='occupancy'`)
+	if err := f.db.Get(&intermediate, `SELECT MIN(e.event_id) FROM business_events e JOIN event_transactions t ON t.id=e.transaction_id WHERE t.domain=1 AND e.event_id<t.last_event_id`); err != nil {
+		t.Fatal(err)
+	}
 	f.call("GET", "/reports/product-lots/"+lot.ID+fmt.Sprintf("?as_of=%s&through_event_id=%d", url.QueryEscape(snapshot.AsOf), intermediate), "", 422)
 	rangePath := "/reports/operations/" + op + "?from=2026-11-05&to=2026-11-05&page_size=1"
 	var report struct {
@@ -622,8 +639,8 @@ func TestG2ConcurrentHTTPAndHealth(t *testing.T) {
 	for s := range statuses {
 		sum += s
 	}
-	if sum != 201+409 {
-		t.Fatal("occupancy competition", sum)
+	if sum != 201+201 {
+		t.Fatal("concurrent free-form batch labels", sum)
 	}
 	req := httptest.NewRequest("GET", "/healthz", nil)
 	w := httptest.NewRecorder()

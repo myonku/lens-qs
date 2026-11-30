@@ -16,21 +16,6 @@ import (
 	"github.com/myonku/lens-qs-api/internal/store"
 )
 
-type ProductLot struct {
-	ID                string  `db:"id" json:"id"`
-	SharedFormNo      string  `db:"shared_form_no" json:"shared_form_no"`
-	SampleIdentity    string  `db:"sample_identity" json:"sample_identity"`
-	SampleIdentityKey string  `db:"sample_identity_key" json:"sample_identity_key"`
-	SampleRaw         *string `db:"sample_raw" json:"sample_raw"`
-	SampleProject     *string `db:"sample_project" json:"sample_project"`
-	SampleModel       *string `db:"sample_model" json:"sample_model"`
-	SampleSpec        *string `db:"sample_spec" json:"sample_spec"`
-	SampleSize        *string `db:"sample_size" json:"sample_size"`
-	SampleSide        *string `db:"sample_side" json:"sample_side"`
-	Version           int64   `db:"version" json:"version"`
-	CreatedBy         string  `db:"created_by" json:"created_by"`
-	CreatedAt         string  `db:"created_at" json:"created_at"`
-}
 type Group struct {
 	ID             string `db:"id" json:"id"`
 	LotID          string `db:"product_lot_id" json:"product_lot_id"`
@@ -40,6 +25,7 @@ type Group struct {
 	Kind           string `db:"inspection_kind" json:"inspection_kind"`
 	Template       string `db:"template_version" json:"template_version"`
 	State          string `db:"reporting_state" json:"reporting_state"`
+	CloseKind      string `db:"close_kind" json:"close_kind,omitempty"`
 	Mode           string `db:"batch_mode" json:"batch_mode"`
 	Version        int64  `db:"version" json:"version"`
 	CreatedBy      string `db:"created_by" json:"created_by"`
@@ -77,21 +63,33 @@ type Revision struct {
 	Reason       *string `json:"reason"`
 }
 type Detail struct {
-	Submission Submission `json:"submission"`
-	Revision   Revision   `json:"current_revision"`
-	Derived    Derived    `json:"derived"`
-	Issues     []Issue    `json:"issues"`
+	Submission Submission  `json:"submission"`
+	Revision   Revision    `json:"current_revision"`
+	Derived    Derived     `json:"derived"`
+	Issues     []Issue     `json:"issues"`
+	Lot        *ProductLot `json:"product_lot,omitempty"`
 }
 type Mutation struct {
-	Lot      *ProductLot `json:"product_lot,omitempty"`
-	Group    *Group      `json:"group,omitempty"`
-	Details  []Detail    `json:"details,omitempty"`
-	Progress *Progress   `json:"progress,omitempty"`
+	Lot      *ProductLot     `json:"product_lot,omitempty"`
+	Group    *Group          `json:"group,omitempty"`
+	Details  []Detail        `json:"details,omitempty"`
+	Progress *Progress       `json:"progress,omitempty"`
+	Target   *PassRateTarget `json:"pass_rate_target,omitempty"`
 }
+
+type writeScope uint8
+
+const (
+	inspectionWrite writeScope = iota
+	registrationWrite
+	targetWrite
+)
+
 type Request struct {
 	SuccessStatus              int
 	ActorID, Key, Method, Path string
 	Raw                        []byte
+	Scope                      writeScope
 }
 type Repository struct{ w *store.WriteTx }
 
@@ -100,6 +98,12 @@ func reasonConflict(reason string) error {
 }
 func versionConflict(id string, current int64) error {
 	return httpx.Conflict("数据已被修改，请刷新核对", map[string]any{"reason": "version_conflict", "entity_id": id, "current_version": current})
+}
+func checkExpectedVersion(expected int64) error {
+	if expected < 1 || expected > MaxQuantity {
+		return httpx.BadRequest("expected_version must be a positive safe integer")
+	}
+	return nil
 }
 func typeForbidden(expected, target string) error {
 	return httpx.NewError(403, "forbidden", "检验类型不允许", map[string]string{"reason": "inspection_kind_forbidden", "expected_kind": expected, "target_kind": target})
@@ -114,7 +118,7 @@ func Write(ctx context.Context, db *sqlx.DB, req Request, clock func() time.Time
 	if strings.TrimSpace(req.Key) == "" {
 		return Mutation{}, false, httpx.BadRequest("X-Idempotency-Key required")
 	}
-	w, e := store.BeginWrite(ctx, db, req.ActorID, true, clock)
+	w, e := store.BeginWrite(ctx, db, req.ActorID, req.Scope != targetWrite, clock)
 	if e != nil {
 		return Mutation{}, false, e
 	}
@@ -125,6 +129,9 @@ func Write(ctx context.Context, db *sqlx.DB, req Request, clock func() time.Time
 	}
 	if w.Actor.ReadOnly {
 		return fail(httpx.NewError(403, "forbidden", "当前账户为只读，无法填报", map[string]string{"reason": "read_only"}))
+	}
+	if req.Scope != inspectionWrite && !w.Actor.Admin {
+		return fail(httpx.NewError(403, "forbidden", "需要管理员权限", map[string]string{"reason": "admin_required"}))
 	}
 	h := sha256.Sum256(append([]byte(req.Method+"\x00"+req.Path+"\x00"+w.Actor.Kind+"\x00"), req.Raw...))
 	fingerprint := hex.EncodeToString(h[:])
@@ -167,34 +174,16 @@ func Write(ctx context.Context, db *sqlx.DB, req Request, clock func() time.Time
 	}
 	return result, false, nil
 }
-func (r *Repository) CreateLot(shared, identity string, reference Content) (ProductLot, error) {
-	shared = strings.TrimSpace(shared)
-	identity = strings.TrimSpace(identity)
-	if shared == "" || identity == "" {
-		return ProductLot{}, invalid("identity_required", "shared_form_no")
-	}
-	w := r.w
-	l := ProductLot{id.New(), shared, identity, identity, reference.SampleRaw, reference.SampleProject, reference.SampleModel, reference.SampleSpec, reference.SampleSize, reference.SampleSide, 1, w.Actor.ID, w.Time}
-	var existing string
-	e := w.GetContext(w.Context, &existing, w.Rebind(`SELECT id FROM product_lots WHERE shared_form_no=? AND sample_identity_key=?`), shared, identity)
-	if e == nil {
-		return l, httpx.Conflict("product_lot_exists", map[string]string{"reason": "product_lot_exists", "product_lot_id": existing})
-	}
-	if e != sql.ErrNoRows {
-		return l, e
-	}
-	_, e = w.NamedExecContext(w.Context, `INSERT INTO product_lots(id,shared_form_no,sample_identity,sample_identity_key,sample_raw,sample_project,sample_model,sample_spec,sample_size,sample_side,version,created_by,created_at) VALUES(:id,:shared_form_no,:sample_identity,:sample_identity_key,:sample_raw,:sample_project,:sample_model,:sample_spec,:sample_size,:sample_side,:version,:created_by,:created_at)`, l)
-	if e == nil {
-		e = w.Event("create", "product_lot", l.ID, nil, l, nil)
-	}
-	return l, e
-}
-func (r *Repository) CreateGroup(lotID, operationID string) (Group, error) {
+func (r *Repository) CreateGroup(lotID, operationID string, echo registrationEcho) (Group, error) {
 	w := r.w
 	if e := r.checkOperation(operationID); e != nil {
 		return Group{}, e
 	}
-	if _, e := readOne[ProductLot](w.Context, w, `SELECT * FROM product_lots WHERE id=?`, lotID); e != nil {
+	lot, e := registeredLot(w.Context, w, lotID, "product_lot_id")
+	if e != nil {
+		return Group{}, e
+	}
+	if e = lot.checkEcho(echo, ""); e != nil {
 		return Group{}, e
 	}
 	var existing string
@@ -205,7 +194,7 @@ func (r *Repository) CreateGroup(lotID, operationID string) (Group, error) {
 	if lookupErr != sql.ErrNoRows {
 		return Group{}, lookupErr
 	}
-	g := Group{ID: id.New(), LotID: lotID, OperationID: operationID, Kind: w.Actor.Kind, Template: "general-1", State: "OPEN", Mode: "EMPTY", Version: 1, CreatedBy: w.Actor.ID, CreatedAt: w.Time}
+	g := Group{ID: id.New(), LotID: lotID, OperationID: operationID, Kind: w.Actor.Kind, Template: formfields.CurrentTemplateVersion, State: "OPEN", Mode: "EMPTY", Version: 1, CreatedBy: w.Actor.ID, CreatedAt: w.Time}
 	var op struct {
 		Code   string `db:"code"`
 		Label  string `db:"label"`
@@ -219,7 +208,16 @@ func (r *Repository) CreateGroup(lotID, operationID string) (Group, error) {
 	}
 	g.OperationCode = op.Code
 	g.OperationLabel = op.Label
-	_, e := w.NamedExecContext(w.Context, `INSERT INTO operation_groups(id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,batch_mode,version,created_by,created_at) VALUES(:id,:product_lot_id,:operation_id,:operation_code,:operation_label,:inspection_kind,:template_version,:reporting_state,:batch_mode,:version,:created_by,:created_at)`, g)
+	if g.Kind == "NORMAL" {
+		route, at, err := r.normalRoute(g)
+		if err != nil {
+			return g, err
+		}
+		if at > 0 && route[at-1].GroupID == nil {
+			return g, previousOperationRequired(route[at-1])
+		}
+	}
+	_, e = w.NamedExecContext(w.Context, `INSERT INTO operation_groups(id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,batch_mode,version,created_by,created_at) VALUES(:id,:product_lot_id,:operation_id,:operation_code,:operation_label,:inspection_kind,:template_version,:reporting_state,:batch_mode,:version,:created_by,:created_at)`, g)
 	if e == nil {
 		e = w.Event("create", "operation_group", g.ID, nil, g, nil)
 	}
@@ -264,107 +262,6 @@ func (r *Repository) checkUngrouped(createdBy string) error {
 	}
 	return operationForbidden()
 }
-func (r *Repository) GroupState(id string, expected int64, closed bool, reason string) (Group, error) {
-	if expected < 1 || expected > MaxQuantity {
-		return Group{}, httpx.BadRequest("expected_version must be a positive safe integer")
-	}
-	g, e := r.group(id)
-	if e != nil {
-		return g, e
-	}
-	if expected != g.Version {
-		return g, versionConflict(g.ID, g.Version)
-	}
-	if strings.TrimSpace(reason) == "" {
-		return g, invalid("reason_required", "reason")
-	}
-	before := g
-	g.State = "OPEN"
-	if closed {
-		g.State = "CLOSED"
-	}
-	if before.State == g.State {
-		return g, reasonConflict("group_state_conflict")
-	}
-	g.Version++
-	_, e = r.w.ExecContext(r.w.Context, r.w.Rebind(`UPDATE operation_groups SET reporting_state=?,version=? WHERE id=? AND version=?`), g.State, g.Version, id, expected)
-	if e == nil {
-		e = r.w.Event("state", "operation_group", id, before, g, &reason)
-	}
-	return g, e
-}
-func (r *Repository) slot(s Submission, release bool) error {
-	if s.GroupID == nil {
-		return nil
-	}
-	g, e := r.group(*s.GroupID)
-	if e != nil {
-		return e
-	}
-	before := g
-	w := r.w
-	conflict := func(reason string) error {
-		ids := []string{}
-		query := `SELECT submission_id FROM submission_slots WHERE operation_group_id=?`
-		args := []any{g.ID}
-		if reason == "batch_no_exists" {
-			query += ` AND batch_key=?`
-			args = append(args, *s.BatchNo)
-		}
-		if e := w.SelectContext(w.Context, &ids, w.Rebind(query+` ORDER BY submission_id`), args...); e != nil {
-			return e
-		}
-		return httpx.Conflict("检验范围已占用", map[string]any{"reason": reason, "operation_group_id": g.ID, "existing_submission_ids": ids, "existing_scope": g.Mode, "batch_no": s.BatchNo, "allowed_action": "edit_existing"})
-	}
-	if release {
-		_, e = w.ExecContext(w.Context, w.Rebind(`DELETE FROM submission_slots WHERE submission_id=?`), s.ID)
-	} else {
-		if g.State == "CLOSED" {
-			return httpx.Conflict("工序组已结束填报", map[string]string{"reason": "operation_group_closed", "operation_group_id": g.ID})
-		}
-		if g.Mode == "WHOLE" && s.Scope == "WHOLE" {
-			return conflict("whole_submission_exists")
-		}
-		if g.Mode != "EMPTY" && g.Mode != s.Scope {
-			return conflict("batch_scope_conflict")
-		}
-		key := ""
-		if s.BatchNo != nil {
-			key = *s.BatchNo
-		}
-		var n int
-		if e = w.GetContext(w.Context, &n, w.Rebind(`SELECT COUNT(*) FROM submission_slots WHERE operation_group_id=? AND batch_key=?`), g.ID, key); e != nil {
-			return e
-		}
-		if n > 0 {
-			return conflict("batch_no_exists")
-		}
-		_, e = w.ExecContext(w.Context, w.Rebind(`INSERT INTO submission_slots VALUES(?,?,?)`), g.ID, key, s.ID)
-	}
-	if e != nil {
-		return e
-	}
-	var n int
-	var whole int
-	if e = w.GetContext(w.Context, &n, w.Rebind(`SELECT COUNT(*) FROM submission_slots WHERE operation_group_id=?`), g.ID); e != nil {
-		return e
-	}
-	if e = w.GetContext(w.Context, &whole, w.Rebind(`SELECT COUNT(*) FROM submission_slots WHERE operation_group_id=? AND batch_key=''`), g.ID); e != nil {
-		return e
-	}
-	g.Mode = "EMPTY"
-	if n > 0 {
-		g.Mode = "SPLIT"
-	}
-	if whole > 0 {
-		g.Mode = "WHOLE"
-	}
-	g.Version++
-	if _, e = w.ExecContext(w.Context, w.Rebind(`UPDATE operation_groups SET batch_mode=?,version=? WHERE id=?`), g.Mode, g.Version, g.ID); e != nil {
-		return e
-	}
-	return w.Event("occupancy", "operation_group", g.ID, before, g, nil)
-}
 
 type SaveInput struct {
 	ID              string
@@ -375,6 +272,7 @@ type SaveInput struct {
 	BatchSet        bool
 	Patch           json.RawMessage
 	Reason          *string
+	Registration    registrationEcho
 }
 
 func normalizeBatch(s *string) *string {
@@ -391,14 +289,14 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	w := r.w
 	s := Submission{ID: id.New(), Kind: w.Actor.Kind, State: "ACTIVE", Version: 1, CreatedBy: w.Actor.ID, CreatedAt: w.Time, LastSavedBy: w.Actor.ID, LastSavedAt: w.Time}
 	base := EmptyContent()
-	template := "general-1"
+	var group Group
 	no := int64(1)
 	var baseID *string
 	var before any
 	create := in.ID == ""
 	if !create {
-		if in.ExpectedVersion < 1 || in.ExpectedVersion > MaxQuantity {
-			return Detail{}, httpx.BadRequest("expected_version must be a positive safe integer")
+		if err := checkExpectedVersion(in.ExpectedVersion); err != nil {
+			return Detail{}, err
 		}
 		if e := w.GetContext(w.Context, &s, w.Rebind(`SELECT * FROM inspection_submissions WHERE id=?`), in.ID); e != nil {
 			if e == sql.ErrNoRows {
@@ -411,11 +309,11 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 			return Detail{}, typeForbidden(w.Actor.Kind, s.Kind)
 		}
 		if s.GroupID != nil {
-			g, e := r.group(*s.GroupID)
-			if e != nil {
-				return Detail{}, e
+			var err error
+			group, err = r.group(*s.GroupID)
+			if err != nil {
+				return Detail{}, err
 			}
-			template = g.Template
 		} else if e := r.checkUngrouped(s.CreatedBy); e != nil {
 			return Detail{}, e
 		}
@@ -438,35 +336,47 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 		no = revno + 1
 		s.Version++
 	}
-	if s.GroupID != nil && (in.GroupSet || in.GroupID != nil || in.BatchSet) {
+	if s.GroupID != nil && (in.GroupSet || in.GroupID != nil) {
 		return Detail{}, httpx.BadRequest("归组身份不可修改", map[string]string{"reason": "immutable_identity"})
 	}
 	if !create && in.GroupSet && (in.GroupID == nil || strings.TrimSpace(*in.GroupID) == "") {
 		return Detail{}, httpx.BadRequest("绑定组必须非空")
 	}
-	needSlot := create || s.GroupID == nil && in.GroupID != nil
-	if s.GroupID == nil {
-		if in.BatchSet || create {
-			s.BatchNo = normalizeBatch(in.BatchNo)
+	bindGroup := s.GroupID == nil
+	if bindGroup {
+		if blank(in.GroupID) {
+			return Detail{}, invalid("form_registration_required", "operation_group_id")
 		}
-		if in.GroupID != nil {
-			s.GroupID = in.GroupID
+		s.GroupID = in.GroupID
+		var err error
+		group, err = r.group(*s.GroupID)
+		if err != nil {
+			return Detail{}, err
 		}
+		var active bool
+		if err = w.GetContext(w.Context, &active, w.Rebind(`SELECT active FROM dict_items WHERE id=?`), group.OperationID); err != nil {
+			return Detail{}, err
+		}
+		if !active {
+			return Detail{}, invalid("inactive_operation", "operation_group_id")
+		}
+		if group.Kind == "NORMAL" && group.State == "CLOSED" {
+			return Detail{}, httpx.Conflict("工序组已结束填报", map[string]string{"reason": "operation_group_closed", "operation_group_id": group.ID})
+		}
+	}
+	if in.BatchSet || create {
+		s.BatchNo = normalizeBatch(in.BatchNo)
 	}
 	s.Scope = "WHOLE"
 	if s.BatchNo != nil {
 		s.Scope = "SPLIT"
 	}
-	if s.GroupID != nil && needSlot {
-		g, e := r.group(*s.GroupID)
-		if e != nil {
-			return Detail{}, e
-		}
-		template = g.Template
-	} else if create && s.GroupID == nil {
-		if e := r.checkUngrouped(s.CreatedBy); e != nil {
-			return Detail{}, e
-		}
+	lot, e := registeredLot(w.Context, w, group.LotID, "operation_group_id")
+	if e != nil {
+		return Detail{}, e
+	}
+	if e = lot.checkEcho(in.Registration, ""); e != nil {
+		return Detail{}, e
 	}
 	if len(in.Patch) == 0 {
 		in.Patch = []byte(`{}`)
@@ -475,18 +385,30 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	if e := httpx.DecodeStrict(in.Patch, &patchObject); e != nil {
 		return Detail{}, e
 	}
-	if !create && len(patchObject) == 0 && in.GroupID == nil && !in.BatchSet {
+	if !bindGroup && !in.BatchSet && len(patchObject) == 0 {
 		return Detail{}, httpx.BadRequest("empty patch")
 	}
 	content, e := Merge(base, in.Patch, s.Kind)
 	if e != nil {
 		return Detail{}, e
 	}
-	d, issues, e := Derive(content, s.GroupID != nil, time.Now())
+	var echo registrationEcho
+	if e = json.Unmarshal(in.Patch, &echo); e != nil {
+		return Detail{}, e
+	}
+	prefix := "patch."
+	if create {
+		prefix = "content."
+	}
+	if e = lot.checkEcho(echo, prefix); e != nil {
+		return Detail{}, e
+	}
+	lot.applyTo(&content)
+	d, issues, e := Derive(content, true, snapshotNow(w.Time))
 	if e != nil {
 		return Detail{}, e
 	}
-	rev := Revision{ID: id.New(), SubmissionID: s.ID, No: no, BaseID: baseID, Template: template, Schema: "2", Content: content, SavedBy: w.Actor.ID, SavedName: w.Actor.Name, SavedAt: w.Time, Reason: in.Reason}
+	rev := Revision{ID: id.New(), SubmissionID: s.ID, No: no, BaseID: baseID, Template: formfields.CurrentTemplateVersion, Schema: formfields.CurrentSchemaVersion, Content: content, SavedBy: w.Actor.ID, SavedName: w.Actor.Name, SavedAt: w.Time, Reason: in.Reason}
 	s.CurrentRevisionID = rev.ID
 	s.LastSavedBy = w.Actor.ID
 	s.LastSavedAt = w.Time
@@ -513,21 +435,20 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 		return Detail{}, e
 	}
 	rev = output[0]
-	if needSlot {
-		if e = r.slot(s, false); e != nil {
-			return Detail{}, e
-		}
+	totalChanged := !sameValue(content.Counts.Total, base.Counts.Total)
+	quantitiesChanged := bindGroup || totalChanged || !sameValue(content.Counts.Qualified, base.Counts.Qualified)
+	if e = r.submissionChanged(group, lot.InitialQty, quantitiesChanged, totalChanged, bindGroup || in.BatchSet); e != nil {
+		return Detail{}, e
 	}
-	if s.Kind == "NORMAL" && s.GroupID != nil && content.Counts.Total != nil &&
-		(needSlot || base.Counts.Total == nil || *content.Counts.Total != *base.Counts.Total) {
-		if e = r.checkPreviousOperationQuantity(*s.GroupID); e != nil {
+	if s.Kind == "NORMAL" {
+		if e = r.lockInitialQuantity(&lot); e != nil {
 			return Detail{}, e
 		}
 	}
 	if e = w.Event("content_saved", "submission", s.ID, before, s, in.Reason); e != nil {
 		return Detail{}, e
 	}
-	return Detail{s, rev, d, issues}, nil
+	return Detail{s, rev, d, issues, &lot}, nil
 }
 func (r *Repository) insertRevision(rev Revision, d Derived) error {
 	w := r.w
@@ -561,8 +482,8 @@ func (r *Repository) insertRevision(rev Revision, d Derived) error {
 	return nil
 }
 func (r *Repository) Cancel(id string, expected int64, reason string) (Submission, error) {
-	if expected < 1 || expected > MaxQuantity {
-		return Submission{}, httpx.BadRequest("expected_version must be a positive safe integer")
+	if err := checkExpectedVersion(expected); err != nil {
+		return Submission{}, err
 	}
 	w := r.w
 	var s Submission
@@ -575,8 +496,10 @@ func (r *Repository) Cancel(id string, expected int64, reason string) (Submissio
 	if s.Kind != w.Actor.Kind {
 		return s, typeForbidden(w.Actor.Kind, s.Kind)
 	}
+	var group Group
 	if s.GroupID != nil {
-		if _, e := r.group(*s.GroupID); e != nil {
+		var e error
+		if group, e = r.group(*s.GroupID); e != nil {
 			return s, e
 		}
 	} else if e := r.checkUngrouped(s.CreatedBy); e != nil {
@@ -597,11 +520,17 @@ func (r *Repository) Cancel(id string, expected int64, reason string) (Submissio
 	s.CancelledBy = &w.Actor.ID
 	s.CancelledAt = &w.Time
 	s.CancelReason = &reason
-	if e := r.slot(s, true); e != nil {
-		return s, e
-	}
 	if _, e := w.ExecContext(w.Context, w.Rebind(`UPDATE inspection_submissions SET state=?,version=?,cancelled_by=?,cancelled_at=?,cancel_reason=? WHERE id=? AND version=?`), s.State, s.Version, s.CancelledBy, s.CancelledAt, s.CancelReason, id, expected); e != nil {
 		return s, e
+	}
+	if s.GroupID != nil {
+		lot, err := getLot(w.Context, w, group.LotID)
+		if err != nil {
+			return s, err
+		}
+		if err := r.submissionChanged(group, lot.InitialQty, true, true, true); err != nil {
+			return s, err
+		}
 	}
 	return s, w.Event("cancel", "submission", id, before, s, &reason)
 }

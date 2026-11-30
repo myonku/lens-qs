@@ -16,16 +16,10 @@ import (
 	"github.com/myonku/lens-qs-api/internal/store"
 )
 
-var dimensions = []string{"product_lot_id", "shared_form_no", "sample_identity", "operation_id", "inspection_kind", "batch_no", "scope", "machine_no", "paper_unit_text", "paper_inspector", "paper_submitter", "paper_machine_operator", "paper_handover_by", "sample_project", "sample_model", "sample_spec", "sample_size", "sample_side", "sample_raw", "created_by", "last_saved_by", "inspection_day", "inspection_month"}
+var dimensions = []string{"product_lot_id", "shared_form_no", "sample_type_id", "sample_identity", "operation_id", "inspection_kind", "batch_no", "scope", "machine_no", "paper_unit_text", "paper_inspector", "paper_submitter", "paper_machine_operator", "paper_handover_by", "sample_project", "sample_model", "sample_spec", "sample_size", "sample_side", "sample_raw", "created_by", "last_saved_by", "inspection_day", "inspection_month"}
 
 func dimensionSQL(name string) string {
 	switch name {
-	case "shared_form_no":
-		return "p.shared_form_no"
-	case "sample_identity":
-		return "p.sample_identity"
-	case "sample_raw":
-		return "r.sample_raw"
 	case "inspection_day":
 		return "r.paper_inspected_day"
 	case "inspection_month":
@@ -60,6 +54,9 @@ type dimensionValues struct {
 	D20 *string `db:"d20"`
 	D21 *string `db:"d21"`
 	D22 *string `db:"d22"`
+	D23 *string `db:"d23"`
+	D24 *string `db:"d24"`
+	D25 *string `db:"d25"`
 }
 type statRow struct {
 	dimensionValues
@@ -122,11 +119,11 @@ func (h HTTP) dimensions(c *gin.Context) {
 		return
 	}
 	items := []gin.H{}
-	labels := map[string]string{"product_lot_id": "生产批ID", "shared_form_no": "共享表单号", "sample_identity": "完整型号", "operation_id": "工序", "inspection_kind": "检验类型", "batch_no": "检验批号", "scope": "整批/分批", "machine_no": "机台", "paper_unit_text": "计量单位", "paper_inspector": "纸面检验人", "paper_submitter": "送检人", "paper_machine_operator": "操机员", "paper_handover_by": "交接员", "sample_project": "项目", "sample_model": "型号", "sample_spec": "规格", "sample_size": "大小", "sample_side": "左右", "sample_raw": "样品原文", "created_by": "创建账号", "last_saved_by": "最近保存账号", "inspection_day": "检验业务日", "inspection_month": "检验业务月"}
+	labels := map[string]string{"product_lot_id": "生产批ID", "shared_form_no": "共享表单号", "sample_type_id": "完整样品类型ID", "sample_identity": "完整样品类型", "operation_id": "工序", "inspection_kind": "检验类型", "batch_no": "检验批号", "scope": "整批/分批", "machine_no": "机台", "paper_unit_text": "计量单位", "paper_inspector": "纸面检验人", "paper_submitter": "送检人", "paper_machine_operator": "操机员", "paper_handover_by": "交接员", "sample_project": "项目", "sample_model": "型号", "sample_spec": "规格", "sample_size": "大小", "sample_side": "左右", "sample_raw": "样品原文", "created_by": "创建账号", "last_saved_by": "最近保存账号", "inspection_day": "检验业务日", "inspection_month": "检验业务月"}
 	for _, name := range dimensions {
 		source := "content." + name
 		switch name {
-		case "product_lot_id", "shared_form_no", "sample_identity":
+		case "product_lot_id", "shared_form_no", "sample_type_id", "sample_identity", "sample_raw", "sample_project", "sample_model", "sample_spec", "sample_size", "sample_side":
 			source = "product_lot." + name
 		case "operation_id":
 			source = "operation_group.operation_id"
@@ -163,11 +160,10 @@ func selectStats(ctx context.Context, q store.Reader, f Filter, by []string) ([]
 	return rows, e
 }
 func aggregateRows(rows []statRow, key map[string]*string) (Aggregate, error) {
-	contents := make([]Content, len(rows))
-	for i, r := range rows {
-		contents[i].Counts = Counts{r.Total, r.Qualified, r.Defect}
-	}
-	s, e := AggregateCounts(contents)
+	s, e := aggregateCountValues(len(rows), func(i int) Counts {
+		r := rows[i]
+		return Counts{r.Total, r.Qualified, r.Defect}
+	})
 	return Aggregate{key, len(rows), CountsResult{s.Total, s.Qualified, s.Defect}, s.PassRate, s.Reason}, e
 }
 func meta(ctx context.Context, q store.Reader, f Filter, s store.Snapshot, rows []statRow) (statisticMeta, error) {
@@ -305,9 +301,10 @@ func defectStats(ctx context.Context, q store.Reader, f Filter, s store.Snapshot
 	where, args := f.where(false)
 	out := []DefectResult{}
 	inner, outer := []string{}, []string{}
+	cellCount := len(formfields.DefectGroups) * len(formfields.Surfaces)
 	for i, d := range formfields.DefectGroups {
 		for j, surface := range formfields.Surfaces {
-			n := i*3 + j
+			n := i*len(formfields.Surfaces) + j
 			col := d.Code + "_" + surface
 			inner = append(inner, fmt.Sprintf("COALESCE(SUM(l.%s),0) c%d,CASE WHEN COUNT(l.seq)=0 OR COUNT(l.%s)<COUNT(l.seq) THEN 1 ELSE 0 END u%d", col, n, col, n))
 			outer = append(outer, fmt.Sprintf("CAST(COALESCE(SUM(c%d),0) AS TEXT),COALESCE(SUM(u%d),0)", n, n))
@@ -321,9 +318,9 @@ func defectStats(ctx context.Context, q store.Reader, f Filter, s store.Snapshot
 		return nil, e
 	}
 	defer result.Close()
-	known := make([]string, 105)
-	unknown := make([]int, 105)
-	dest := make([]any, 0, 210)
+	known := make([]string, cellCount)
+	unknown := make([]int, cellCount)
+	dest := make([]any, 0, 2*cellCount)
 	for i := range known {
 		dest = append(dest, &known[i], &unknown[i])
 	}
