@@ -465,8 +465,11 @@ func (h HTTP) operationReport(c *gin.Context) {
 			Label string `db:"label" json:"label"`
 		}
 		e := q.GetContext(ctx, &op, q.Rebind(`SELECT id,code,label FROM dict_items WHERE id=? AND category='inspection_operation'`), c.Param("id"))
-		if e != nil {
+		if e == sql.ErrNoRows {
 			return nil, httpx.NotFound("工序不存在")
+		}
+		if e != nil {
+			return nil, e
 		}
 		l, e := list(ctx, q, f, snapshotTime(s))
 		if e != nil {
@@ -480,6 +483,15 @@ func (h HTTP) operationReport(c *gin.Context) {
 		summary, e := summary(ctx, q, sf, s, by)
 		if e != nil {
 			return nil, e
+		}
+		if l.Unknown > 0 {
+			var cancelled int
+			where, args := f.where(true)
+			if err := q.GetContext(ctx, &cancelled, q.Rebind(`SELECT COUNT(*)`+joined+where+
+				` AND r.paper_inspected_day IS NULL AND s.state='CANCELLED'`), args...); err != nil {
+				return nil, err
+			}
+			summary.Notes = append(summary.Notes, fmt.Sprintf("业务检验日未知的单据中，有效 %d 张，已取消 %d 张", l.Unknown-cancelled, cancelled))
 		}
 		rangeSummary := gin.H{"groups": summary.Groups, "included_revision_ids": summary.Included, "notes": summary.Notes}
 		if summary.Total != nil {
@@ -635,11 +647,10 @@ func (h HTTP) saveActions(c *gin.Context) {
 			args = append(args, v.Get("saved_by"))
 		}
 		events := []struct {
-			Actor    string `db:"actor_id"`
-			EntityID string `db:"entity_id"`
-			After    string `db:"after_json"`
+			Actor string `db:"actor_id"`
+			After string `db:"after_json"`
 		}{}
-		if e := q.SelectContext(ctx, &events, q.Rebind(`SELECT e.actor_id,e.entity_id,e.after_json FROM business_events e JOIN event_transactions t ON t.id=e.transaction_id AND t.domain=1`+where), args...); e != nil {
+		if e := q.SelectContext(ctx, &events, q.Rebind(`SELECT e.actor_id,e.after_json FROM business_events e JOIN event_transactions t ON t.id=e.transaction_id AND t.domain=1`+where), args...); e != nil {
 			return nil, e
 		}
 		var conditions []string

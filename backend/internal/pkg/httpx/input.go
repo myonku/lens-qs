@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -72,14 +73,18 @@ func DecodeStrict(raw []byte, dst any) error {
 	return nil
 }
 func Query(c *gin.Context, names ...string) error {
+	if c.Request.Method == http.MethodGet && c.Request.ContentLength != 0 {
+		return BadRequest("GET 不接受正文")
+	}
+	values, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		return BadRequest("查询参数格式错误")
+	}
 	allowed := map[string]bool{}
 	for _, s := range names {
 		allowed[s] = true
 	}
-	if c.Request.Method == http.MethodGet && c.Request.ContentLength != 0 {
-		return BadRequest("GET 不接受正文")
-	}
-	for k, v := range c.Request.URL.Query() {
+	for k, v := range values {
 		if !allowed[k] || len(v) != 1 {
 			return BadRequest("未知或重复参数", map[string]string{"parameter": k})
 		}

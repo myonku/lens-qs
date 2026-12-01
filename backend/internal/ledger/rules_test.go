@@ -93,6 +93,27 @@ func TestG1CountsComparabilityAndOverflow(t *testing.T) {
 	}
 }
 
+func TestPassRateRoundsExactHalfUp(t *testing.T) {
+	for _, tc := range []struct {
+		total, qualified int64
+		want             float64
+	}{
+		{800, 57, 7.13},
+		{9_000_000_000_000_000, 7_233_750_000_000_000, 80.38},
+		{9_000_000_000_000_000, 7_233_749_999_999_999, 80.37},
+	} {
+		c := Content{Counts: Counts{Total: &tc.total, Qualified: &tc.qualified}}
+		derived, _, err := Derive(c, true, time.Now())
+		if err != nil || derived.PassRate == nil || *derived.PassRate != tc.want {
+			t.Fatalf("detail rate for %d/%d = %v (%v), want %.2f", tc.qualified, tc.total, derived.PassRate, err, tc.want)
+		}
+		summary, err := AggregateCounts([]Content{c})
+		if err != nil || summary.PassRate == nil || *summary.PassRate != tc.want {
+			t.Fatalf("summary rate for %d/%d = %v (%v), want %.2f", tc.qualified, tc.total, summary.PassRate, err, tc.want)
+		}
+	}
+}
+
 func TestG1DefectUnknownIsPerSubmission(t *testing.T) {
 	contents := []Content{{Lines: []Line{{Seq: 1, Defects: map[string]Cells{"prick": {Concave: ptr(int64(2))}}}, {Seq: 2, Defects: map[string]Cells{"prick": {Concave: nil}}}}}, {Lines: []Line{}}}
 	out, e := AggregateDefects(contents)

@@ -15,7 +15,7 @@
 | [公共设计](docs/common-design.md) | 账户、字典、模板、解析、安全、备份及性能要求 |
 | [API契约](docs/api.md) | 各端点的输入输出、分页、错误、幂等及调用流程 |
 | [样品参考资料](docs/reference-data.md) | 22 项完整图纸、样品字段及辅助解析 |
-| [表单号登记与工序合格率目标](docs/form-registration-and-pass-rate-targets.md) | 本轮改造范围及验收场景 |
+| [表单号登记与工序合格率目标](docs/form-registration-and-pass-rate-targets.md) | `0012` 阶段的改造范围及验收场景 |
 | [登记与目标验收记录](docs/form-registration-verification.md) | 本机装配、HTTP 验收和后端测试结果 |
 | [订单批次登记与检验追溯实施计划](docs/order-batch-registration-plan.md) | 订单批次登记规则、实施步骤和验收 |
 

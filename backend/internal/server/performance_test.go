@@ -51,11 +51,21 @@ func TestG2AnnualScalePerformance(t *testing.T) {
 	// Every 100 submissions share a lot/group. One percent use machine target,
 	// producing a 1000-record query scope across a 100000-record database.
 	exec(`INSERT INTO form_registrations(id,shared_form_no,sample_type_id,form_total_qty,order_batch_counter,version,created_by,created_at)
-		SELECT 'perf-form-'||CAST(n AS TEXT),'PERF-'||CAST(n AS TEXT),'sample-type-05',2000000,'2',1,?,? FROM g2_load WHERE n<500`, f.uid, source.Submission.CreatedAt)
-	exec(`INSERT INTO product_lots(id,form_registration_id,order_batch_no,order_batch_qty,version,created_by,created_at)
-		SELECT 'perf-lot-'||CAST(n AS TEXT),'perf-form-'||CAST(n/2 AS TEXT),CAST(n%2+1 AS TEXT),1000000,1,?,? FROM g2_load WHERE n<1000`, f.uid, source.Submission.CreatedAt)
-	exec(`INSERT INTO operation_groups(id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,batch_mode,version,created_by,created_at) SELECT 'perf-group-'||CAST(n AS TEXT),'perf-lot-'||CAST(n AS TEXT),?,'PERF','性能工序','NORMAL','general-1','OPEN','SPLIT',101,?,? FROM g2_load WHERE n<1000`, op, f.uid, source.Submission.CreatedAt)
-	exec(`INSERT INTO inspection_submissions(id,operation_group_id,batch_no,scope,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at) SELECT 'perf-sub-'||CAST(n AS TEXT),'perf-group-'||CAST(n/100 AS TEXT),CAST(n AS TEXT),'SPLIT','NORMAL','ACTIVE',CASE WHEN n%10=0 THEN 2 ELSE 1 END,'perf-rev-'||CAST(n AS TEXT)||CASE WHEN n%10=0 THEN '-next' ELSE '' END,?,?,?,? FROM g2_load`, f.uid, source.Submission.CreatedAt, f.uid, source.Submission.LastSavedAt)
+		SELECT 'perf-form-'||CAST(n AS TEXT),'PERF-'||CAST(n AS TEXT),'sample-type-05',2000000,'2',3,?,? FROM g2_load WHERE n<500`, f.uid, source.Submission.CreatedAt)
+	exec(`INSERT INTO product_lots(id,form_registration_id,order_batch_no,order_batch_qty,normal_route_version,version,created_by,created_at)
+		SELECT 'perf-lot-'||CAST(n AS TEXT),'perf-form-'||CAST(n/2 AS TEXT),CAST(n%2+1 AS TEXT),1000000,2,1,?,? FROM g2_load WHERE n<1000`, f.uid, source.Submission.CreatedAt)
+	exec(`INSERT INTO normal_route_steps(product_lot_id,operation_id,position,previous_operation_id)
+		SELECT p.id,r.operation_id,r.position,r.previous_operation_id FROM product_lots p CROSS JOIN normal_route_steps r
+		WHERE p.id LIKE 'perf-lot-%' AND r.product_lot_id=?`, lot.ID)
+	exec(`INSERT INTO operation_groups(id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,
+		template_version,reporting_state,batch_mode,batch_no_counter,version,created_by,created_at)
+		SELECT 'perf-group-'||CAST(n AS TEXT),'perf-lot-'||CAST(n AS TEXT),?,'PERF','性能工序','NORMAL',?,'OPEN','EMPTY','100',101,?,?
+		FROM g2_load WHERE n<1000`, op, g.Template, f.uid, source.Submission.CreatedAt)
+	exec(`INSERT INTO inspection_submissions(id,operation_group_id,batch_no,batch_no_source,scope,inspection_kind,state,
+		version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at)
+		SELECT 'perf-sub-'||CAST(n AS TEXT),'perf-group-'||CAST(n/100 AS TEXT),CAST(n%100+1 AS TEXT),'AUTO','SPLIT','NORMAL','ACTIVE',
+		CASE WHEN n%10=0 THEN 2 ELSE 1 END,'perf-rev-'||CAST(n AS TEXT)||CASE WHEN n%10=0 THEN '-next' ELSE '' END,?,?,?,?
+		FROM g2_load`, f.uid, source.Submission.CreatedAt, f.uid, source.Submission.LastSavedAt)
 	rs, e := tx.Queryx(`SELECT * FROM submission_revisions LIMIT 0`)
 	if e != nil {
 		t.Fatal(e)
@@ -127,7 +137,6 @@ func TestG2AnnualScalePerformance(t *testing.T) {
 		}
 		exec(`INSERT INTO revision_lines(`+strings.Join(lineCols, ",")+`) SELECT `+strings.Join(expr, ",")+` FROM g2_load CROSS JOIN revision_lines l WHERE l.revision_id=?`+where, source.Revision.ID)
 	}
-	exec(`INSERT INTO submission_slots(operation_group_id,batch_key,submission_id) SELECT operation_group_id,batch_no,id FROM inspection_submissions WHERE id LIKE 'perf-sub-%'`)
 	exec(`INSERT INTO quantity_changes(id,revision_id,kind,direction,quantity,reason,occurred_date,occurred_at) SELECT 'perf-change-'||r.id,r.id,'LOSS','DECREASE',NULL,'待核对',NULL,NULL FROM submission_revisions r WHERE r.id LIKE 'perf-rev-%'`)
 	// The load is one complete fixture transaction. History snapshots remain
 	// internally verifiable; production HTTP batch limits are tested separately.
@@ -144,8 +153,8 @@ func TestG2AnnualScalePerformance(t *testing.T) {
 		'remaining_qty',0,'allocation_status','CLOSED','version',f.version,'created_by',f.created_by,'created_at',f.created_at`)
 	lotJSON := object(`'order_batch_id',p.id,'form_registration_id',p.form_registration_id,'order_batch_no',p.order_batch_no,
 		'order_batch_qty',p.order_batch_qty,'version',p.version,'created_by',p.created_by,'created_at',p.created_at`)
-	groupJSON := object(`'id',g.id,'product_lot_id',g.product_lot_id,'operation_id',g.operation_id,'operation_code',g.operation_code,'operation_label',g.operation_label,'inspection_kind',g.inspection_kind,'template_version',g.template_version,'reporting_state',g.reporting_state,'batch_mode',g.batch_mode,'version',g.version,'created_by',g.created_by,'created_at',g.created_at`)
-	subJSON := object(`'id',s.id,'operation_group_id',s.operation_group_id,'batch_no',s.batch_no,'scope',s.scope,'inspection_kind',s.inspection_kind,'state',s.state,'version',s.version,'current_revision_id',s.current_revision_id,'created_by',s.created_by,'created_at',s.created_at,'last_saved_by',s.last_saved_by,'last_saved_at',s.last_saved_at`)
+	groupJSON := object(`'id',g.id,'product_lot_id',g.product_lot_id,'operation_id',g.operation_id,'operation_code',g.operation_code,'operation_label',g.operation_label,'inspection_kind',g.inspection_kind,'template_version',g.template_version,'reporting_state',g.reporting_state,'version',g.version,'created_by',g.created_by,'created_at',g.created_at`)
+	subJSON := object(`'id',s.id,'operation_group_id',s.operation_group_id,'batch_no',s.batch_no,'batch_no_source',s.batch_no_source,'inspection_kind',s.inspection_kind,'state',s.state,'version',s.version,'current_revision_id',s.current_revision_id,'created_by',s.created_by,'created_at',s.created_at,'last_saved_by',s.last_saved_by,'last_saved_at',s.last_saved_at`)
 	for _, entity := range []struct{ table, alias, pattern, action, json string }{{"form_registrations", "f", "perf-form-%", "create", formJSON}, {"product_lots", "p", "perf-lot-%", "create", lotJSON}, {"operation_groups", "g", "perf-group-%", "create", groupJSON}, {"inspection_submissions", "s", "perf-sub-%", "content_saved", subJSON}} {
 		name := map[string]string{"form_registrations": "form_registration", "product_lots": "order_batch", "operation_groups": "operation_group", "inspection_submissions": "submission"}[entity.table]
 		exec(`INSERT INTO business_events(transaction_id,actor_id,actor_name,action,entity,entity_id,after_json,created_at) SELECT 'perf-load',?,'性能操作者',?,?,`+entity.alias+`.id,`+entity.json+`,? FROM `+entity.table+` `+entity.alias+` WHERE `+entity.alias+`.id LIKE ?`, f.uid, entity.action, name, source.Submission.CreatedAt, entity.pattern)

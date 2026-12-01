@@ -1,12 +1,11 @@
-// Package ledger contains the round-one domain and storage foundation. No HTTP
-// business routes are registered until round two.
+// Package ledger implements the inspection ledger and its HTTP interfaces.
 package ledger
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"math"
+	"math/bits"
 	"regexp"
 	"sort"
 	"strings"
@@ -273,6 +272,18 @@ func Add(a, b int64) (int64, error) {
 	return a + b, nil
 }
 
+// roundedPassRate rounds comparable counts with a positive total to hundredths
+// of a percent before converting to the JSON number.
+func roundedPassRate(qualified, total int64) *float64 {
+	hi, lo := bits.Mul64(uint64(qualified), 10_000)
+	hundredths, remainder := bits.Div64(hi, lo, uint64(total))
+	if 2*remainder >= uint64(total) {
+		hundredths++
+	}
+	rate := float64(hundredths) / 100
+	return &rate
+}
+
 type CountUnit struct {
 	Value        *int64 `json:"value"`
 	KnownSum     int64  `json:"known_sum"`
@@ -352,8 +363,7 @@ func Derive(c Content, grouped bool, now time.Time) (Derived, []Issue, error) {
 	} else if *t == 0 {
 		reason = "zero_denominator"
 	} else {
-		r := math.Round(float64(*q)/float64(*t)*10000) / 100
-		d.PassRate = &r
+		d.PassRate = roundedPassRate(*q, *t)
 	}
 	if reason != "" {
 		d.PassRateReason = &reason
@@ -514,8 +524,7 @@ func aggregateCountValues(count int, at func(int) Counts) (Summary, error) {
 	case s.Total.KnownSum == 0:
 		r = "zero_denominator"
 	default:
-		v := math.Round(float64(s.Qualified.KnownSum)/float64(s.Total.KnownSum)*10000) / 100
-		s.PassRate = &v
+		s.PassRate = roundedPassRate(s.Qualified.KnownSum, s.Total.KnownSum)
 	}
 	if r != "" {
 		s.Reason = &r

@@ -67,6 +67,8 @@ func TestG2NewEndpointMatrix(t *testing.T) {
 	}
 	f.call("GET", "/reports/product-lots/"+lot.ID+"?as_of=", "", 422)
 	f.call("GET", "/reports/operations/"+op, "", 400)
+	f.call("GET", "/order-batches?shared_form_no=%ZZ", "", 400)
+	f.call("GET", "/submissions/export?all=true;inspection_kind=SAMPLING", "", 400)
 	f.request("POST", "/api/v2/submissions", `{"content":{}}`, f.token, "", 400)
 	f.request("POST", "/api/v2/submissions", `{"inspection_kind":"SAMPLING","content":{}}`, f.token, "kind-forbidden", 403)
 	var info apiResponse = f.call("PATCH", "/submissions/"+d.Submission.ID, `{"expected_version":99,"patch":{"remark":"stale"}}`, 409)

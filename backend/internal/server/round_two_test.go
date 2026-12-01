@@ -515,14 +515,22 @@ func TestG2QueriesStatisticsAndHistory(t *testing.T) {
 	}
 	f.call("GET", "/reports/product-lots/"+lot.ID+fmt.Sprintf("?as_of=%s&through_event_id=%d", url.QueryEscape(snapshot.AsOf), intermediate), "", 422)
 	rangePath := "/reports/operations/" + op + "?from=2026-11-05&to=2026-11-05&page_size=1"
+	f.save(g.ID, `{"counts":{"total_qty":0,"qualified_qty":0}}`)
 	var report struct {
 		Total   int             `json:"total"`
 		Unknown int             `json:"unknown_day_count"`
 		Summary json.RawMessage `json:"summary"`
 	}
 	decode(t, f.call("GET", rangePath, "", 200).Data, &report)
-	if report.Total != 1 || report.Unknown != 1 {
+	if report.Total != 1 || report.Unknown != 2 {
 		t.Fatal(report)
+	}
+	var rangeSummary struct {
+		Notes []string `json:"notes"`
+	}
+	decode(t, report.Summary, &rangeSummary)
+	if !slices.Contains(rangeSummary.Notes, "业务检验日未知的单据中，有效 1 张，已取消 1 张") {
+		t.Fatal("unknown inspection days were not split by status", rangeSummary.Notes)
 	}
 	var report2 struct {
 		Summary json.RawMessage `json:"summary"`

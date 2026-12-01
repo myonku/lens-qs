@@ -41,9 +41,9 @@ Cookie 默认 sid、HttpOnly、Path=/、SameSite=Lax，HTTPS 使用 Secure；也
 
 所有声明分页的接口使用 page（默认1，正整数）、page_size（默认20，1–100）。非法/越界返回400，不静默回退。响应 data 含 items、total、page、page_size；total 为完整筛选范围条数。目录查询为非分页 items/total，除非端点另有说明。
 
-参数不得重复；group_by 使用单个逗号分隔字符串，不能重复参数名。未知字段/查询参数400并指出 path/parameter。GET 不接受请求正文。字段表中的省略表示默认或保持，null 只在明确可空处允许。
+参数不得重复，group_by 使用单个逗号分隔字符串。未知字段或查询参数返回 400 并指出 path 或 parameter，查询串格式错误也返回 400。GET 请求正文返回 400。字段表中的省略表示默认或保持，null 只在明确可空处允许。
 
-列表按 created_at DESC,id DESC；内容版本按 revision_no DESC；审计按 event_id DESC；目录按 sort_no ASC,code ASC。统计分组按维度值稳定升序，null 排最后。客户端不能传任意 SQL sort 表达式。台账与参考图号的 keyword 是按原大小写的文字包含匹配，不解释为通配表达式，两库语义一致。
+列表默认按 created_at DESC,id DESC。内容版本按 revision_no DESC，审计按 event_id DESC，目录按 sort_no ASC,code ASC。统计分组按维度值稳定升序，null 排最后。客户端不能传任意 SQL sort 表达式。台账与参考图号的 keyword 是按原大小写的文字包含匹配，不解释为通配表达式，两库语义一致。
 
 ### 1.3 写入幂等与并发
 
@@ -468,6 +468,8 @@ surfaces为`{code,label}`数组，固定按concave/convex/both排列，中文名
 
 `GET /order-batches` 是两类检验账号共用的填报候选。可按 `form_registration_id` 精确筛选、按 `shared_form_no` 包含匹配或按 `sample_identity` 精确匹配，`keyword` 搜索表单号、图纸及样品原文。使用 `page` 和 `page_size` 分页。每项分别提供 `shared_form_no`、`order_batch_no`、`order_batch_id`、批次数量及样品资料。前端用两个号码显示候选，用稳定订单 ID 建组。`GET /product-lots` 同样列出订单批次，`GET /product-lots/{id}` 读取订单详情。
 
+订单批次列表按 `created_at` 降序。同秒创建的记录按 `order_batch_no` 的数值降序，再按 `order_batch_id` 降序。
+
 工序组、提交正文或补丁可回传表单号、完整样品类型和样品字段供核对，显式 null 同样参与校验。提交的字段须与订单所属表单的当前资料一致。表单登记写入时，型号、规格、大小、左右和图纸原文只能回传对应目录值。
 
 ### 6.2 GET/POST /product-lots/{id}/operation-groups
@@ -480,7 +482,7 @@ GET 可选 `inspection_kind=NORMAL/SAMPLING/ALL`，默认 ALL。返回 `items/to
 
 POST 正文为 `{operation_id,inspection_kind?}`，路径 ID 为已登记订单批次的 `order_batch_id`。`operation_id` 为启用工序 ID，省略类型取当前账户，null 或非法枚举返回 400，相反类型返回 403。201 返回 OperationGroup，通常从 OPEN 和版本 1 开始，零目标 OQC 可在建组事务中关闭。已存在时返回 409 `operation_group_exists` 和现有组 ID。正常检验须先建立该批路线指定的前序组。ARC 建组后两支路均可独立建组。抽检直接选启用工序。
 
-### 6.3 GET /operation-groups/、POST /operation-groups//close|reopen
+### 6.3 GET /operation-groups/{id}、POST /operation-groups/{id}/close 或 /reopen
 
 GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回 `close_kind=AUTO` 或 `MANUAL`。关闭后的正常组接受已有有效单补填、更正和取消。抽检组保持开放。
 
@@ -535,11 +537,11 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 
 普通后序在路线前序有有效单据后，可在已提交合格量内先填。未知合格数或超过本单已填总数的合格数暂不计入。超出前序可用合格量返回 422 `total_qty_exceeds_previous_operation_qualified_qty`，附带组 ID、前序组 ID 和名称，以及本次校验使用的 `total_qty` 和 `previous_operation_qualified_qty`。
 
-当前路线在 ARC 镀膜后并行设置 DMC+CNC+LOGO 和量测，两路共用 该订单内 ARC 的可用合格量及订单数量上限。ARC 最终产出已确定、两路有效单表头总数齐全且合计到达目标时，两组同事务关闭，必要时补建零量空组。OQC 只取 DMC+CNC+LOGO 的可用合格量。两支路关闭且合并工序合格数齐全后，OQC 获得最终目标。全部走量测时目标为零，OQC 可跳过建组，已建空组可自动关闭。
+当前路线在 ARC 镀膜后并行设置 DMC+CNC+LOGO 和量测，两路共用该订单内 ARC 的可用合格量及订单数量上限。ARC 最终产出已确定、两路有效单表头总数齐全且合计到达目标时，两组同事务关闭，必要时补建零量空组。OQC 只取 DMC+CNC+LOGO 的可用合格量。两支路关闭且合并工序合格数齐全后，OQC 获得最终目标。全部走量测时目标为零，OQC 可跳过建组，已建空组可自动关闭。
 
 数量更正、取消和组状态操作会重算受影响的工序。后序超限时整次操作回滚。原自动关闭条件失效时重新开放相关组。抽检按工序标签独立保存和统计，适用独立发号和人员候选规则。
 
-### 7.3 PATCH /submissions/
+### 7.3 PATCH /submissions/{id}
 
 正文为 `{expected_version,patch,reason?,operation_group_id?}`。`patch` 是内容补丁，仅归组时可省略。`reason` 可空，记录本次更正说明。
 
@@ -553,7 +555,7 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 
 已归组单据固定归属、检验类型和批次号。已归组时传顶层 `operation_group_id` 返回 400 `immutable_identity`。关闭的正常组仍可更正已有有效单，取消单返回 409 `submission_cancelled`。
 
-### 7.4 POST /submissions//cancel
+### 7.4 POST /submissions/{id}/cancel
 
 正文 `{expected_version,reason}`，reason非空白。200返回取消后的Detail；单据version+1，content/revision_no不变，state=CANCELLED，设置取消证据并退出当前统计。正常检验按新累计重新校验受影响的工序。
 
@@ -563,7 +565,7 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 
 正文为 `{items:[<7.1请求>,...]}`，接受 1–100 项新建。201 返回 `{items:[Detail,...]}`，编号与结果按输入顺序。同一项的协议或业务校验失败时返回该 HTTP 状态与错误码，`details.index` 为零起始位置。单据、编号计数、候选、工序状态、审计和成功缓存全部回滚。
 
-### 7.6 GET /submissions、GET /submissions/
+### 7.6 GET /submissions、GET /submissions/{id}
 
 GET列表分页，返回每单一个Detail；取消单保留最后版。支持以下参数，均使用当前版字段：
 
@@ -615,7 +617,7 @@ changes为 `{path,old,new}` 数组，路径对应content字段；lines按seq比�
 
 inspection_kind默认NORMAL，可SAMPLING/ALL。选组与类型显式不一致422 inspection_kind_mismatch。没有类型筛选的读取全部可见，不等于统计默认ALL。
 
-所有统计响应包含as_of、through_event_id、included_revision_ids、unknown_day_count、notes。as_of/事件上界表示本次一致读快照，统计端点不接受历史as_of查询；历史查询使用表单或订单批次报告。结果无数据仍给空集合与0值，不返回伪造良率。
+按检验单当前版本计算的统计响应包含 `as_of`、`through_event_id`、`included_revision_ids`、`unknown_day_count`、`notes`。`as_of` 和事件上界标识本次一致读快照。历史查询使用表单或订单批次报告。结果无数据时返回空集合、零计数和空良率。
 
 ### 8.2 数值结构及良率
 
@@ -625,7 +627,7 @@ AggregateNumber统一 `{value,known_sum,unknown_count,complete}`，unknown_count
 {"total_qty":{"value":null,"known_sum":100,"unknown_count":1,"complete":false},"qualified_qty":{"value":190,"known_sum":190,"unknown_count":0,"complete":true},"defect_qty":{"value":10,"known_sum":10,"unknown_count":0,"complete":true}}
 ```
 
-pass_rate为百分数两位小数；不能计算时null，reason按以下优先级：no_records、incomplete_denominator、incomplete_numerator、incomparable_counts（任一单或合计分子超过分母）、zero_denominator。有效时reason=null。分母/分子完整可比才计算，不平均单据百分比。
+`pass_rate` 用合并后的表头计数计算百分数，精确四舍五入到两位小数。可计算时 `pass_rate_reason` 为 null。无法计算时 `pass_rate` 为 null，原因按 `no_records`、`incomplete_denominator`、`incomplete_numerator`、`incomparable_counts`、`zero_denominator` 的顺序判定。任一单或合计分子超过分母时视为不可比。
 
 ### 8.3 GET /stats/dimensions、GET /stats/summary
 
@@ -698,7 +700,7 @@ PATCH 使用 `expected_version`，可更新正文中的任一配置项，省略�
 
 在同一秒内可用 `as_of` 和 `through_event_id` 复验相同视图。截止时点早于历史起点时返回 422 `history_unavailable`，当时尚未登记的表单或订单批次返回 404。
 
-### 9.2 GET /reports/operations/
+### 9.2 GET /reports/operations/{id}
 
 from/to两端必填；date_basis默认inspection_day，也可created_at；可按 `form_registration_id`、`shared_form_no`、`order_batch_id`（或 `product_lot_id`）、`order_batch_no`、检验类型及分页筛选，检验类型默认 NORMAL。操作工序ID存在但无记录200空结果，不存在404。格式/逆序422，缺端点400。
 
@@ -712,7 +714,7 @@ summary为整个筛选范围的有效结果，不限当前页，含按表单登�
 
 `GET /audit-logs` 登录可读，支持分页及 `entity`、`entity_id`、`actor_id`、`from`、`to` 筛选，日期按系统时点 `[from,to)` 计算。可查询 `form_registration`、`order_batch`、`operation_group`、`submission`、`pass_rate_target`、`user`、`dict_item`、`sample_cache`、`auth`。响应含 `items`、`total`、`page`、`page_size`，每项为 `{event_id,transaction_id,actor_id,actor_name,action,entity,entity_id,before,after,reason,created_at}`，按 `event_id` 倒序。表单的 `create`、`update`、`allocation_changed` 以表单登记 ID 查询，订单批次的 `create`、`update` 以订单批次 ID 查询。登记和目标维护均独立于单据的 `content_saved`，业务历史的事件上界采用可回放事务的末事件。
 
-管理员可按 `person_candidate` 查询收录、冻结和恢复。两支路联动动作的两条工序组状态事件共享 `transaction_id`。旧事件的 `before` 和 `after` 保留当时的结构。
+管理员可按 `person_candidate` 查询收录、冻结、恢复和删除。两支路联动动作的两条工序组状态事件共享 `transaction_id`。旧事件的 `before` 和 `after` 保留当时的结构。
 
 `GET /healthz` 无包装返回 `{status:"ok",time:<UTC时点>}`；依赖不可用时503返回status=unavailable。`GET /` 无包装返回name/version，版本信息不表示文档功能已全部通过验收。
 

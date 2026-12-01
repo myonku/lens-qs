@@ -6,7 +6,7 @@
 
 | 类别 | 初始候选值 | 用途 |
 |---|---|---|
-| inspection_operation | 一次加硬、PhCh旋涂变色、二次加硬、ARC镀膜、DMC+CNC+LOGO、OQC+包装 | 正常检验按启用工序顺序填报，抽检用作工序标签 |
+| inspection_operation | 一次加硬、PhCh旋涂变色、二次加硬、ARC镀膜、DMC+CNC+LOGO、量测、OQC+包装 | 正常检验按订单批次绑定的路线填报，抽检使用启用工序作为标签 |
 | sample_project | M1、M2 | 项目，独立录入，不能从下面的图号清单反推 |
 | sample_model | VID1、VID1 Rx、VID2、SINGLET | 型号片段 |
 | sample_spec | S1、S2 | 规格 |
@@ -16,7 +16,7 @@
 
 字典别名用于辅助匹配。登记的完整类型从图纸目录选择，每项 ID 引用整条图纸，型号、规格、大小和左右随该项提供。项目由管理员维护，未给出时保持未知。
 
-工序清单以 [`backend/data/inspection_operations.csv`](../backend/data/inspection_operations.csv) 为准，由后端启动时同步；维护规则见[后端说明](../backend/README.md#工序映射表与启动同步)。旧库 GENERAL 保留兼容，不在新清单中自动新增。
+后端启动时按工序清单同步启用状态和展示顺序。正常路线的前序关系按稳定工序编码确定，ARC 镀膜后分为 DMC+CNC+LOGO 和量测，OQC+包装承接 DMC+CNC+LOGO。旧库保留 `GENERAL` 供历史数据引用。 [工序清单](../backend/data/inspection_operations.csv) · [维护规则](../backend/README.md#工序映射表与启动同步) · [路线设计](design.md#32-订单批次路线)
 
 ## 2. 参考部件号
 
