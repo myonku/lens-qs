@@ -52,14 +52,7 @@ func TestUpgradeFromTwelveReleasesSamplingOnlyLock(t *testing.T) {
 	if err = setup.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	inv, err := Inspect(ctx, db, driver)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = Upgrade(ctx, db, driver, inv.Fingerprint); err != nil {
-		t.Fatal(err)
-	}
-	if err = CheckReady(ctx, db, driver); err != nil {
+	if _, err = migrate(ctx, db, driver, 14, true); err != nil {
 		t.Fatal(err)
 	}
 	var sampled, normal, events int
@@ -103,11 +96,11 @@ func TestUpgradeFromElevenLoadsReferenceSampleTypes(t *testing.T) {
 	if err = db.QueryRow(`SELECT username,password_hash FROM users WHERE id='kept'`).Scan(&user, &hash); err != nil || user != "kept" || hash != "fixture-hash" {
 		t.Fatal("upgrade changed existing account", user, err)
 	}
-	insert := db.Rebind(`INSERT INTO product_lots(id,shared_form_no,sample_identity,sample_identity_key,version,created_by,created_at,sample_type_id,initial_qty) VALUES(?,'UNIQUE-FORM',?,?,1,'kept','2026-11-05T00:00:00Z',?,0)`)
-	if _, err = db.Exec(insert, "lot-1", samples[0].DrawingNo, samples[0].DrawingNo, samples[0].ID); err != nil {
+	insert := db.Rebind(`INSERT INTO form_registrations(id,shared_form_no,sample_type_id,form_total_qty,version,created_by,created_at) VALUES(?,'UNIQUE-FORM',?,0,1,'kept','2026-11-05T00:00:00Z')`)
+	if _, err = db.Exec(insert, "form-1", samples[0].ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Exec(insert, "lot-2", samples[1].DrawingNo, samples[1].DrawingNo, samples[1].ID); err == nil {
+	if _, err = db.Exec(insert, "form-2", samples[1].ID); err == nil {
 		t.Fatal("schema allowed a duplicate form number across sample types")
 	}
 }

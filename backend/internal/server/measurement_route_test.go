@@ -99,7 +99,7 @@ func TestMeasurementRouteCompletionAndRollback(t *testing.T) {
 		t.Fatal("ARC final target did not reach both branches", p)
 	}
 	limit := f.call("POST", "/submissions", qtySubmission(measure, 11, 10), 422)
-	requireReason(t, limit, "total_qty_exceeds_initial_qty")
+	requireReason(t, limit, "total_qty_exceeds_order_batch_qty")
 	if limit.Details["total_qty"] != float64(101) {
 		t.Fatal("expected combined branch total", limit)
 	}

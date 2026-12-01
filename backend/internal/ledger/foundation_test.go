@@ -40,7 +40,7 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatal(e)
 	}
 	f.run("NORMAL", func(r *Repository) (Mutation, error) {
-		l, e := r.saveRegistration("", 0, fixtureRegistration(" QS-001 ", "sample-type-05"))
+		l, e := fixtureOrder(r, " QS-001 ")
 		f.lot = l
 		return Mutation{Lot: &l}, e
 	})
@@ -61,7 +61,14 @@ func fixtureRegistration(form, sampleType string) registrationInput {
 		SharedFormNo: httpx.Optional[string]{Set: true, Value: &form},
 		SampleTypeID: httpx.Optional[string]{Set: true, Value: &sampleType},
 		SampleRaw:    httpx.Optional[string]{Set: true, Value: ptr("  原始 型号  ")},
-	}, InitialQty: json.RawMessage("1000")}
+	}, TotalQty: json.RawMessage("1000")}
+}
+func fixtureOrder(r *Repository, number string) (ProductLot, error) {
+	form, err := r.saveRegistration("", 0, fixtureRegistration(number, "sample-type-05"))
+	if err != nil {
+		return ProductLot{}, err
+	}
+	return r.saveOrderBatch(form.ID, "", 0, orderBatchInput{Quantity: json.RawMessage("1000")})
 }
 func (f *fixture) run(actor string, fn func(*Repository) (Mutation, error)) Mutation {
 	f.t.Helper()
@@ -262,7 +269,7 @@ func TestG1ConcurrentDuplicateBatchesAndBatchRollback(t *testing.T) {
 		t.Fatal("race", success)
 	}
 	other := f.run("NORMAL", func(r *Repository) (Mutation, error) {
-		lot, err := r.saveRegistration("", 0, fixtureRegistration("QS-002", "sample-type-05"))
+		lot, err := fixtureOrder(r, "QS-002")
 		if err != nil {
 			return Mutation{}, err
 		}
@@ -359,10 +366,10 @@ func TestG1IdentityAndBatchNumbers(t *testing.T) {
 	// The form number is case-sensitive and unique across sample types.
 	f.run("NORMAL", func(r *Repository) (Mutation, error) {
 		l, e := r.saveRegistration("", 0, fixtureRegistration("qs-001", "sample-type-06"))
-		if e == nil && l.ID == f.lot.ID {
+		if e == nil && l.ID == f.lot.RegistrationID {
 			t.Fatal("case merged")
 		}
-		return Mutation{Lot: &l}, e
+		return Mutation{Registration: &l}, e
 	})
 	_, _, e := Write(context.Background(), f.db, Request{ActorID: "NORMAL", Key: "duplicate-lot", Method: "POST", Path: "internal"}, nil, func(r *Repository) (Mutation, error) {
 		_, e := r.saveRegistration("", 0, fixtureRegistration(" QS-001 ", "sample-type-06"))

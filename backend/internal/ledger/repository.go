@@ -86,13 +86,14 @@ type Detail struct {
 	Lot        *ProductLot `json:"product_lot,omitempty"`
 }
 type Mutation struct {
-	Lot        *ProductLot      `json:"product_lot,omitempty"`
-	Group      *Group           `json:"group,omitempty"`
-	Details    []Detail         `json:"details,omitempty"`
-	Progress   *Progress        `json:"progress,omitempty"`
-	Target     *PassRateTarget  `json:"pass_rate_target,omitempty"`
-	Candidate  *PersonCandidate `json:"person_candidate,omitempty"`
-	Completion *Completion      `json:"completion,omitempty"`
+	Registration *FormRegistration `json:"form_registration,omitempty"`
+	Lot          *ProductLot       `json:"product_lot,omitempty"`
+	Group        *Group            `json:"group,omitempty"`
+	Details      []Detail          `json:"details,omitempty"`
+	Progress     *Progress         `json:"progress,omitempty"`
+	Target       *PassRateTarget   `json:"pass_rate_target,omitempty"`
+	Candidate    *PersonCandidate  `json:"person_candidate,omitempty"`
+	Completion   *Completion       `json:"completion,omitempty"`
 }
 
 type writeScope uint8
@@ -198,11 +199,11 @@ func (r *Repository) CreateGroup(lotID, operationID string, echo registrationEch
 	if e := r.checkOperation(operationID); e != nil {
 		return Group{}, e
 	}
-	lot, e := registeredLot(w.Context, w, lotID, "product_lot_id")
+	lot, e := getLot(w.Context, w, lotID)
 	if e != nil {
 		return Group{}, e
 	}
-	if e = lot.checkEcho(echo, ""); e != nil {
+	if e = lot.checkEcho(echo, "", lot.RegistrationID); e != nil {
 		return Group{}, e
 	}
 	var existing string
@@ -321,10 +322,10 @@ type SaveInput struct {
 	Registration    registrationEcho
 }
 
-func nextBatchNo(group Group) (string, error) {
-	counter, ok := new(big.Int).SetString(group.BatchCounter, 10)
-	if !ok || counter.Sign() < 0 || counter.String() != group.BatchCounter {
-		return "", fmt.Errorf("invalid batch counter for group %s", group.ID)
+func incrementBatchNo(value string) (string, error) {
+	counter, ok := new(big.Int).SetString(value, 10)
+	if !ok || counter.Sign() < 0 || counter.String() != value {
+		return "", fmt.Errorf("invalid batch counter")
 	}
 	return counter.Add(counter, big.NewInt(1)).String(), nil
 }
@@ -408,7 +409,7 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 		}
 	}
 	if create {
-		number, err := nextBatchNo(group)
+		number, err := incrementBatchNo(group.BatchCounter)
 		if err != nil {
 			return Detail{}, err
 		}
@@ -417,11 +418,11 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 		// Retain the storage constraint inherited from the legacy schema.
 		s.Scope = "SPLIT"
 	}
-	lot, e := registeredLot(w.Context, w, group.LotID, "operation_group_id")
+	lot, e := getLot(w.Context, w, group.LotID)
 	if e != nil {
 		return Detail{}, e
 	}
-	if e = lot.checkEcho(in.Registration, ""); e != nil {
+	if e = lot.checkEcho(in.Registration, "", lot.RegistrationID); e != nil {
 		return Detail{}, e
 	}
 	if len(in.Patch) == 0 {
@@ -446,7 +447,7 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	if create {
 		prefix = "content."
 	}
-	if e = lot.checkEcho(echo, prefix); e != nil {
+	if e = lot.checkEcho(echo, prefix, lot.RegistrationID); e != nil {
 		return Detail{}, e
 	}
 	if e = r.rememberPeople(group.OperationID, base, content, prefix); e != nil {
@@ -488,11 +489,6 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	quantitiesChanged := bindGroup || totalChanged || !sameValue(content.Counts.Qualified, base.Counts.Qualified)
 	if e = r.submissionChanged(group, lot, quantitiesChanged, totalChanged, bindGroup); e != nil {
 		return Detail{}, e
-	}
-	if s.Kind == "NORMAL" {
-		if e = r.lockInitialQuantity(&lot); e != nil {
-			return Detail{}, e
-		}
 	}
 	if e = w.Event("content_saved", "submission", s.ID, before, s, in.Reason); e != nil {
 		return Detail{}, e

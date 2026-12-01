@@ -1,12 +1,12 @@
 # 后端工程：本机开发与联调
 
-当前工作区后端数据库结构版本为 `0014`，本机开发使用 SQLite。业务依据为[需求](../docs/requirements.md)、[设计](../docs/design.md)、[公共设计](../docs/common-design.md)、[字段](../docs/fields.md)与[API](../docs/api.md)。正式实例使用 PostgreSQL 16，其版本、入口及运维方法见[部署说明](../docs/deployment.md)。
+当前工作区后端数据库结构版本为 `0015`，本机开发使用 SQLite。业务依据为[需求](../docs/requirements.md)、[设计](../docs/design.md)、[公共设计](../docs/common-design.md)、[字段](../docs/fields.md)与[API](../docs/api.md)。正式实例使用 PostgreSQL 16，其版本、入口及运维方法见[部署说明](../docs/deployment.md)。
 
 ## 接口范围
 
 公开 `/`、`/healthz`、`POST /api/v2/auth/login`。其余接口均位于 `/api/v2` 且要求登录。用户管理仅管理员可用。所有账户写台账都须满足只读标记和 NORMAL/SAMPLING 类型约束。
 
-`/form-registrations` 提供两类检验共用的登记，`/dict/sample-types` 提供完整图纸类型，`/pass-rate-targets` 提供分检验类型的工序目标与实际值。登记和目标写入由启用且非只读的管理员执行。正式填报以工序组 ID 关联已完成登记的生产批。列表、详情、XLSX 导出、统计和报告均按接口契约读取登记及相应的单据版本。[API 契约](../docs/api.md)
+`/form-registrations` 管理表单及总配额，`/order-batches` 提供正常和抽检共用的订单候选。管理员通过表单下的批次接口新增订单，表单更正和订单改量校验配额与有效填报。`/dict/sample-types` 提供图纸类型，`/pass-rate-targets` 提供按检验类型独立统计的工序目标与实际值。正式检验单通过工序组关联订单批次。[API 契约](../docs/api.md)
 
 共享接口覆盖认证、账户、字典、只读单位、字段模板、一般图号导入及样品辅助解析。检验单支持历史、差异及审计查询。CSV、打印和历史检验台账导入仍列为后续能力。
 
@@ -14,7 +14,7 @@
 
 日常在 `backend` 目录运行，本机 `.env` 可配置 `APP_ENV=dev`、`APP_ADDR=:8080`、`DB_DRIVER=sqlite` 和 `DB_DSN=./data/lens.db`。阶段验证使用独立数据库。用 `go run ./cmd/migrate -status` 查阅已有库版本，并按下文显式初始化或升级。
 
-2026-12-01，本机 `data/lens.db` 通过备份验证和显式升级同步至 `0014`。[本机开发库同步记录](../docs/inspection-entry-and-measurement-plan.md#2026-12-01-本机开发库同步)
+订单批次开发使用新库，例如设置 `DB_DSN=./data/lens-order-batches.db`，再运行本节空库装配。原本机 `0014` 同步记录继续供核对。[本机开发库同步记录](../docs/inspection-entry-and-measurement-plan.md#2026-12-01-本机开发库同步)
 
 ```powershell
 cd D:\Pr\lens-qs\backend
@@ -28,7 +28,7 @@ Invoke-RestMethod http://localhost:8080/healthz
 
 后端地址为 `http://localhost:8080`，API 前缀 `/api/v2`。本机允许来源为 `http://localhost:8080,http://127.0.0.1:8080`，Cookie 使用 HTTP（`COOKIE_SECURE=false`）。Cookie 登录和后续请求须使用同一个主机名。前端后续使用其他域名或端口时，将其准确 Origin 追加到 `.env` 的 `CORS_ORIGINS` 并重启服务；同端口前端需通过开发代理转发 `/api/v2`，后端自身不提供前端应用。监听 `:8080` 可供域内连接，但浏览器来源仍须显式配置，网络可达性取决于本机防火墙和域内网络。
 
-仅在另一台机器首次使用**空库**时执行以下装配；不覆盖已有 `.env`：
+首次使用空库时执行以下装配。已有 `.env` 可用环境变量指定新库路径。
 
 ```powershell
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
@@ -87,7 +87,7 @@ go run ./cmd/migrate -status
 
 输出驱动、无凭据目标位置、迁移、表名、数量、配置冲突、数据摘要与目标指纹，不输出密码哈希或 DSN。SQLite 状态连接使用 mode=ro，不创建缺失数据库或改变源库 journal 模式。
 
-已知完整的 `0006` 测试库使用显式重建，`0007` 至 `0013` 可使用结构升级路径。早期版本、未知或缺损结构、迁移名称冲突及非法关联会拒绝维护。升级保留历史迁移文件和校验依据。
+已知完整的 `0006` 测试库使用显式重建。`0007` 至 `0014` 的已知结构在业务检验数据为空时可显式升级到 `0015`。早期版本、未知或缺损结构、迁移名称冲突及非法关联会拒绝维护。升级保留历史迁移文件和校验依据。
 
 SQLite 先停写，生成并重新打开一致备份，核对数据摘要：
 
@@ -120,6 +120,8 @@ PostgreSQL 使用匹配服务端版本的 `pg_dump --format=custom` 做一致备
 
 `0014` 增加人员候选、文本发号计数、批次号来源和正常路线快照。迁移先按当时目录为已有正常组的批固化旧路线，再由新服务启动加载含量测的目录。历史标签保持原值，各组首个新号为字符串 `"1"`。当前模板为 `general-3`，字段结构为 `4`，历史模板可按保存版本查询。
 
+`0015` 增加表单父表和订单批次，原 `product_lots` 成为订单批次表。当前阶段从独立空库初始化。维护程序会拒绝对含原生产批、检验单或领域事件的数据库应用 `0015`。正常 API 启动校验当前版本和结构。 [阶段计划与验收](../docs/order-batch-registration-plan.md)
+
 ## 当前结构的测试数据重置
 
 ```powershell
@@ -127,16 +129,16 @@ go run ./cmd/reset-testdata  # 只读预览
 go run ./cmd/reset-testdata -confirm-test-data -target-fingerprint <preview-fingerprint>
 ```
 
-先停写和备份。重置仅接受当前 `0014` 结构，清除生产批登记及其路线、检验单、工序组及其计数、领域事件、会话、写入幂等和自动缓存。账号、目录、人员候选、目标配置、模板、人工确认和共享管理审计保留。
+先停写和备份。重置接受当前 `0015` 结构，清除表单登记、订单批次及其路线、检验单、工序组及其计数、领域事件、会话、写入幂等和自动缓存。账号、目录、人员候选、目标配置、模板、人工确认和共享管理审计保留。
 
 ## 核心实现边界
 
 - `ledger.Content / Merge / Derive / AggregateCounts / AggregateDefects`：统一可空字段、补丁、校验、提示与安全整数规则。
-- `ledger.Write / Repository`：在同一事务创建批/组、保存/绑定、关闭/开放、取消及批量编排；Request 固定原始方法/路径/正文、操作者、幂等键及成功状态码。
+- `ledger.Write / Repository`：在同一事务登记表单、创建订单批次及工序组、保存/绑定、关闭/开放、取消及批量编排；Request 固定原始方法/路径/正文、操作者、幂等键及成功状态码。
 - `store.BeginWrite / WriteTx.Event / Commit`：数据库写闸门、当前账号复查、持久逻辑时钟、事务末事件及同事务审计。
 - `store.ReadView / Reader / Snapshot / Boundary`：一致读与完整事务上界；`ledger.Filter` 统一列表、统计及范围报告筛选，详情按页批量读取，历史报告按原子事件边界重放。
 - `field_schemas / form_templates`：持久不可变版本定义；每份保存版本与创建工序/操作者证据绑定。普通接口没有改写历史版本或模板的入口。
-- `ledger` 登记与目标维护复用写闸门、幂等和审计。首次有效单据保存与登记锁定同事务提交，目标实际值在一致读中按工序、检验类型及图纸成员汇总。
+- `ledger` 登记与目标维护复用写闸门、幂等和审计。表单和订单改量与检验写入共用事务闸门，校验数量后提交配额及工序状态。目标实际值按工序、检验类型及图纸成员汇总。
 - `ledger` 人员候选、编号和 ARC 后两支路在原保存事务内写入。组关闭、开放和数量更正读取该批路线，并用有效单据当前版重算受影响的正常工序。
 
 ## 本机全量验证（默认路径）

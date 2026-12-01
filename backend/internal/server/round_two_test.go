@@ -75,7 +75,7 @@ func TestSubmissionExportAndShift(t *testing.T) {
 			t.Fatalf("%s!%s: got %q, want %q (%v)", sheet, cell, got, want, err)
 		}
 	}
-	wantHeaders := []string{"表单号", "样品型号", "检验批次", "检验时间", "检验总数", "合格品", "不合格品"}
+	wantHeaders := []string{"表单号", "样品型号", "订单批次号", "检验批次", "检验时间", "检验总数", "合格品", "不合格品"}
 	for _, defect := range formfields.DefectGroups {
 		wantHeaders = append(wantHeaders, defect.Label)
 	}
@@ -90,21 +90,22 @@ func TestSubmissionExportAndShift(t *testing.T) {
 			t.Fatalf("unexpected header row %d: %v", row, aRows[row-1])
 		}
 	}
-	for cell, want := range map[string]string{"A2": "总计", "B2": "-", "C2": "-", "D2": "-", "E2": "25", "F2": "15", "G2": "10", "H2": "9", "I2": "2"} {
+	for cell, want := range map[string]string{"A2": "总计", "B2": "-", "C2": "-", "D2": "-", "E2": "-", "F2": "25", "G2": "15", "H2": "10", "I2": "9", "J2": "2"} {
 		checkCell(book, a.OperationLabel, cell, want)
 	}
 	for _, row := range []int{5, 6} {
 		checkCell(book, a.OperationLabel, fmt.Sprintf("A%d", row), lot.SharedFormNo)
 		checkCell(book, a.OperationLabel, fmt.Sprintf("B%d", row), lot.SampleIdentity)
-		batch := aRows[row-1][2]
+		checkCell(book, a.OperationLabel, fmt.Sprintf("C%d", row), lot.OrderBatchNo)
+		batch := aRows[row-1][3]
 		want := map[string][2]string{"1": {"4", "0"}, "2": {"5", "2"}}[batch]
 		if want[0] == "" {
 			t.Fatalf("unexpected batch %q", batch)
 		}
 		inspected := map[string]string{"1": "2026-11-05", "2": "2026-11-06T01:30:00Z"}[batch]
-		checkCell(book, a.OperationLabel, fmt.Sprintf("D%d", row), inspected)
-		checkCell(book, a.OperationLabel, fmt.Sprintf("H%d", row), want[0])
-		checkCell(book, a.OperationLabel, fmt.Sprintf("I%d", row), want[1])
+		checkCell(book, a.OperationLabel, fmt.Sprintf("E%d", row), inspected)
+		checkCell(book, a.OperationLabel, fmt.Sprintf("I%d", row), want[0])
+		checkCell(book, a.OperationLabel, fmt.Sprintf("J%d", row), want[1])
 		checkCell(book, a.OperationLabel, fmt.Sprintf("%s%d", remarkCol, row), map[string]string{"1": "当前单据备注\n第二行"}[batch])
 	}
 	for _, row := range []int{1, 2, 4, 5, 6} {
@@ -134,11 +135,11 @@ func TestSubmissionExportAndShift(t *testing.T) {
 	if err != nil || len(bRows) != 5 || bRows[1][0] != "总计" || bRows[4][0] != lot.SharedFormNo {
 		t.Fatal("operation B rows", bRows, err)
 	}
-	checkCell(book, b.OperationLabel, "E2", "9")
-	checkCell(book, b.OperationLabel, "H2", "")
-	checkCell(book, b.OperationLabel, "H5", "")
-	checkCell(book, b.OperationLabel, "F5", "")
-	checkCell(book, b.OperationLabel, "D5", "")
+	checkCell(book, b.OperationLabel, "F2", "9")
+	checkCell(book, b.OperationLabel, "I2", "")
+	checkCell(book, b.OperationLabel, "I5", "")
+	checkCell(book, b.OperationLabel, "G5", "")
+	checkCell(book, b.OperationLabel, "E5", "")
 	for label, want := range map[string]string{"CNC缺陷": "5", "DMC": "0"} {
 		col, err := excelize.ColumnNumberToName(slices.Index(wantHeaders, label) + 1)
 		if err != nil {
@@ -160,7 +161,7 @@ func TestSubmissionExportAndShift(t *testing.T) {
 	for _, flag := range []string{"", "&all=false", "&-all=false"} {
 		paged := export(pagedQuery + flag)
 		rows, err := paged.GetRows(a.OperationLabel)
-		if err != nil || len(rows) != 5 || len(page.Items) != 1 || rows[4][2] != *page.Items[0].Submission.BatchNo {
+		if err != nil || len(rows) != 5 || len(page.Items) != 1 || rows[4][3] != *page.Items[0].Submission.BatchNo {
 			t.Fatalf("export and list pagination differ for %q: %d rows (%v)", flag, len(rows), err)
 		}
 	}
@@ -173,7 +174,7 @@ func TestSubmissionExportAndShift(t *testing.T) {
 		if err != nil || len(rows) != 6 || !slices.Equal(rows[4], aRows[4]) || !slices.Equal(rows[5], aRows[5]) {
 			t.Fatalf("all export did not preserve the full sorted details for %q: %d rows (%v)", flag, len(rows), err)
 		}
-		checkCell(all, a.OperationLabel, "E2", "25")
+		checkCell(all, a.OperationLabel, "F2", "25")
 	}
 	f.call("GET", "/submissions/export?all=invalid", "", 400)
 	f.call("GET", "/submissions/export?all=true&-all=false", "", 400)
@@ -261,9 +262,9 @@ func (f *apiFixture) call(method, path, body string, status int) apiResponse {
 	return f.request(method, "/api/v2"+path, body, f.token, fmt.Sprint(f.n), status)
 }
 func (f *apiFixture) lot() ledger.ProductLot {
-	var lot ledger.ProductLot
-	decode(f.t, f.call("POST", "/product-lots", `{"shared_form_no":" QS-001 ","sample_type_id":"sample-type-05","initial_qty":1000000,"sample_raw":"  原文  ","sample_project":"M2"}`, 201).Data, &lot)
-	return lot
+	var registration ledger.FormRegistration
+	decode(f.t, f.call("POST", "/form-registrations", `{"shared_form_no":" QS-001 ","sample_type_id":"sample-type-05","form_total_qty":1000000,"sample_raw":"  原文  ","sample_project":"M2"}`, 201).Data, &registration)
+	return f.addOrder(registration.ID, 1000000)
 }
 
 func TestUserOperationPermissions(t *testing.T) {
@@ -359,7 +360,7 @@ func TestG2WriteLifecycleAndContracts(t *testing.T) {
 	if d.Revision.Content.SampleRaw == nil || *d.Revision.Content.SampleRaw != "  原文  " || *d.Derived.PassRate != 96 {
 		t.Fatal(d)
 	}
-	f.call("POST", "/product-lots", `{"shared_form_no":"QS-001","sample_type_id":"sample-type-06","initial_qty":100}`, 409)
+	f.call("POST", "/form-registrations", `{"shared_form_no":"QS-001","sample_type_id":"sample-type-06","form_total_qty":100}`, 409)
 	f.call("POST", "/product-lots/"+lot.ID+"/operation-groups", fmt.Sprintf(`{"operation_id":%q}`, a), 409)
 	body := fmt.Sprintf(`{"operation_group_id":%q,"content":%s}`, ga.ID, record)
 	original := f.request("POST", "/api/v2/submissions", body, f.token, "retry-original", 201)

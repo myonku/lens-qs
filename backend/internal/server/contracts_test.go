@@ -46,7 +46,7 @@ func TestG2NewEndpointMatrix(t *testing.T) {
 	op := f.op("A")
 	g := f.group(lot.ID, op, f.token)
 	d := f.save(g.ID, record)
-	reads := []string{"/product-lots", "/product-lots/" + lot.ID, "/product-lots/" + lot.ID + "/operation-groups", "/operation-groups/" + g.ID, "/submissions", "/submissions/" + d.Submission.ID, "/submissions/" + d.Submission.ID + "/revisions", "/submissions/" + d.Submission.ID + "/revisions/" + d.Revision.ID, "/submissions/" + d.Submission.ID + "/diff?from=" + d.Revision.ID + "&to=" + d.Revision.ID, "/stats/dimensions", "/stats/summary", "/stats/defects", "/stats/quantity-changes", "/stats/workload", "/reports/product-lots/" + lot.ID, "/reports/operations/" + op + "?from=2026-11-05&to=2026-11-05", "/audit-logs", "/dict/drawings", "/sample/cache?sample_raw="}
+	reads := []string{"/form-registrations", "/form-registrations/" + lot.RegistrationID, "/order-batches", "/reports/form-registrations/" + lot.RegistrationID, "/product-lots", "/product-lots/" + lot.ID, "/product-lots/" + lot.ID + "/operation-groups", "/operation-groups/" + g.ID, "/submissions", "/submissions/" + d.Submission.ID, "/submissions/" + d.Submission.ID + "/revisions", "/submissions/" + d.Submission.ID + "/revisions/" + d.Revision.ID, "/submissions/" + d.Submission.ID + "/diff?from=" + d.Revision.ID + "&to=" + d.Revision.ID, "/stats/dimensions", "/stats/summary", "/stats/defects", "/stats/quantity-changes", "/stats/workload", "/reports/product-lots/" + lot.ID, "/reports/operations/" + op + "?from=2026-11-05&to=2026-11-05", "/audit-logs", "/dict/drawings", "/sample/cache?sample_raw="}
 	for _, path := range reads {
 		t.Run(path, func(t *testing.T) {
 			f.call("GET", path, "", 200)
@@ -58,7 +58,7 @@ func TestG2NewEndpointMatrix(t *testing.T) {
 			f.call("GET", path, `{}`, 400)
 		})
 	}
-	writes := []struct{ method, path string }{{"POST", "/product-lots"}, {"POST", "/product-lots/" + lot.ID + "/operation-groups"}, {"POST", "/operation-groups/" + g.ID + "/close"}, {"POST", "/operation-groups/" + g.ID + "/reopen"}, {"POST", "/submissions"}, {"POST", "/submissions/batch"}, {"PATCH", "/submissions/" + d.Submission.ID}, {"POST", "/submissions/" + d.Submission.ID + "/cancel"}, {"POST", "/sample/parse"}, {"POST", "/sample/confirm"}, {"POST", "/dict/drawings/import"}}
+	writes := []struct{ method, path string }{{"POST", "/form-registrations"}, {"POST", "/form-registrations/" + lot.RegistrationID + "/order-batches"}, {"PATCH", "/order-batches/" + lot.ID}, {"POST", "/product-lots/" + lot.ID + "/operation-groups"}, {"POST", "/operation-groups/" + g.ID + "/close"}, {"POST", "/operation-groups/" + g.ID + "/reopen"}, {"POST", "/submissions"}, {"POST", "/submissions/batch"}, {"PATCH", "/submissions/" + d.Submission.ID}, {"POST", "/submissions/" + d.Submission.ID + "/cancel"}, {"POST", "/sample/parse"}, {"POST", "/sample/confirm"}, {"POST", "/dict/drawings/import"}}
 	for _, w := range writes {
 		f.call(w.method, w.path, `{"unexpected":1}`, 400)
 	}

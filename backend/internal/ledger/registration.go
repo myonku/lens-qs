@@ -13,31 +13,62 @@ import (
 	"github.com/myonku/lens-qs-api/internal/store"
 )
 
-type ProductLot struct {
-	ID                string  `db:"id" json:"id"`
-	SharedFormNo      string  `db:"shared_form_no" json:"shared_form_no"`
-	SampleIdentity    string  `db:"sample_identity" json:"sample_identity"`
-	SampleIdentityKey string  `db:"sample_identity_key" json:"sample_identity_key"`
-	SampleTypeID      *string `db:"sample_type_id" json:"sample_type_id"`
-	SampleTypeSeqNo   *string `db:"sample_type_seq_no" json:"sample_type_seq_no"`
-	SampleRaw         *string `db:"sample_raw" json:"sample_raw"`
-	SampleProject     *string `db:"sample_project" json:"sample_project"`
-	SampleModel       *string `db:"sample_model" json:"sample_model"`
-	SampleSpec        *string `db:"sample_spec" json:"sample_spec"`
-	SampleSize        *string `db:"sample_size" json:"sample_size"`
-	SampleSide        *string `db:"sample_side" json:"sample_side"`
-	InitialQty        *int64  `db:"initial_qty" json:"initial_qty"`
-	InitialQtyLocked  bool    `db:"initial_qty_locked" json:"initial_qty_locked"`
-	RouteVersion      int     `db:"normal_route_version" json:"-"`
-	Version           int64   `db:"version" json:"version"`
-	CreatedBy         string  `db:"created_by" json:"created_by"`
-	CreatedAt         string  `db:"created_at" json:"created_at"`
+type registrationSample struct {
+	SharedFormNo    string  `db:"shared_form_no" json:"shared_form_no"`
+	SampleTypeID    *string `db:"sample_type_id" json:"sample_type_id"`
+	SampleTypeSeqNo *string `db:"sample_type_seq_no" json:"sample_type_seq_no"`
+	SampleIdentity  string  `db:"sample_identity" json:"sample_identity"`
+	SampleRaw       *string `db:"sample_raw" json:"sample_raw"`
+	SampleProject   *string `db:"sample_project" json:"sample_project"`
+	SampleModel     *string `db:"sample_model" json:"sample_model"`
+	SampleSpec      *string `db:"sample_spec" json:"sample_spec"`
+	SampleSize      *string `db:"sample_size" json:"sample_size"`
+	SampleSide      *string `db:"sample_side" json:"sample_side"`
 }
 
-const lotColumns = `p.*,t.seq_no AS sample_type_seq_no`
-const lotTable = ` FROM product_lots p LEFT JOIN sample_types t ON t.id=p.sample_type_id`
+type FormRegistration struct {
+	registrationSample
+	ID               string `db:"id" json:"form_registration_id"`
+	TotalQty         int64  `db:"form_total_qty" json:"form_total_qty"`
+	AllocatedQty     int64  `db:"allocated_qty" json:"allocated_qty"`
+	RemainingQty     int64  `db:"-" json:"remaining_qty"`
+	AllocationStatus string `db:"-" json:"allocation_status"`
+	BatchCounter     string `db:"order_batch_counter" json:"-"`
+	Version          int64  `db:"version" json:"version"`
+	CreatedBy        string `db:"created_by" json:"created_by"`
+	CreatedAt        string `db:"created_at" json:"created_at"`
+}
 
+type ProductLot struct {
+	registrationSample
+	ID             string `db:"id" json:"order_batch_id"`
+	RegistrationID string `db:"form_registration_id" json:"form_registration_id"`
+	OrderBatchNo   string `db:"order_batch_no" json:"order_batch_no"`
+	Quantity       int64  `db:"order_batch_qty" json:"order_batch_qty"`
+	RouteVersion   int    `db:"normal_route_version" json:"-"`
+	Version        int64  `db:"version" json:"version"`
+	CreatedBy      string `db:"created_by" json:"created_by"`
+	CreatedAt      string `db:"created_at" json:"created_at"`
+}
+
+const sampleTypeJoin = ` JOIN sample_types t ON t.id=f.sample_type_id`
+const registrationSampleColumns = `f.shared_form_no,f.sample_type_id,t.seq_no AS sample_type_seq_no,
+	t.drawing_no AS sample_identity,f.sample_raw,f.sample_project,t.sample_model,t.sample_spec,t.sample_size,t.sample_side`
+const registrationTable = ` FROM form_registrations f` + sampleTypeJoin
+const registrationColumns = `f.id,f.form_total_qty,f.order_batch_counter,f.version,f.created_by,f.created_at,
+	CAST(COALESCE((SELECT SUM(p.order_batch_qty) FROM product_lots p WHERE p.form_registration_id=f.id),0) AS BIGINT) AS allocated_qty,
+	` + registrationSampleColumns
+const lotColumns = `p.*,` + registrationSampleColumns
+const lotTable = ` FROM product_lots p JOIN form_registrations f ON f.id=p.form_registration_id` + sampleTypeJoin
 const sampleTypeColumns = `id,seq_no,drawing_no,sample_model,sample_spec,sample_size,sample_side`
+
+func (f *FormRegistration) deriveAllocation() {
+	f.RemainingQty = f.TotalQty - f.AllocatedQty
+	f.AllocationStatus = "OPEN"
+	if f.RemainingQty == 0 {
+		f.AllocationStatus = "CLOSED"
+	}
+}
 
 func (h HTTP) sampleTypes(c *gin.Context) {
 	if !query(c) {
@@ -69,7 +100,7 @@ func sameValue[T comparable](a, b *T) bool {
 	return *a == *b
 }
 
-func (l ProductLot) checkEcho(echo registrationEcho, prefix string) error {
+func (s registrationSample) checkEcho(echo registrationEcho, prefix, registrationID string) error {
 	formNo := echo.SharedFormNo
 	if formNo.Value != nil {
 		trimmed := strings.TrimSpace(*formNo.Value)
@@ -80,44 +111,41 @@ func (l ProductLot) checkEcho(echo registrationEcho, prefix string) error {
 		got  httpx.Optional[string]
 		want *string
 	}{
-		{"shared_form_no", formNo, &l.SharedFormNo},
-		{"sample_type_id", echo.SampleTypeID, l.SampleTypeID},
-		{"sample_identity", echo.SampleIdentity, &l.SampleIdentity},
-		{"sample_raw", echo.SampleRaw, l.SampleRaw},
-		{"sample_project", echo.SampleProject, l.SampleProject},
-		{"sample_model", echo.SampleModel, l.SampleModel},
-		{"sample_spec", echo.SampleSpec, l.SampleSpec},
-		{"sample_size", echo.SampleSize, l.SampleSize},
-		{"sample_side", echo.SampleSide, l.SampleSide},
+		{"shared_form_no", formNo, &s.SharedFormNo},
+		{"sample_type_id", echo.SampleTypeID, s.SampleTypeID},
+		{"sample_identity", echo.SampleIdentity, &s.SampleIdentity},
+		{"sample_raw", echo.SampleRaw, s.SampleRaw},
+		{"sample_project", echo.SampleProject, s.SampleProject},
+		{"sample_model", echo.SampleModel, s.SampleModel},
+		{"sample_spec", echo.SampleSpec, s.SampleSpec},
+		{"sample_size", echo.SampleSize, s.SampleSize},
+		{"sample_side", echo.SampleSide, s.SampleSide},
 	} {
 		if field.got.Set && !sameValue(field.got.Value, field.want) {
 			return httpx.Validation("表单号或样品资料与登记不一致", gin.H{
-				"reason": "form_registration_mismatch", "path": prefix + field.name, "product_lot_id": l.ID,
+				"reason": "form_registration_mismatch", "path": prefix + field.name, "form_registration_id": registrationID,
 			})
 		}
 	}
 	return nil
 }
 
-func (l ProductLot) applyTo(content *Content) {
-	if l.SampleTypeID == nil {
-		return
-	}
-	content.SharedFormNo = &l.SharedFormNo
-	content.SampleTypeID = l.SampleTypeID
-	content.SampleIdentity = &l.SampleIdentity
-	content.SampleRaw = l.SampleRaw
-	content.SampleProject = l.SampleProject
-	content.SampleModel = l.SampleModel
-	content.SampleSpec = l.SampleSpec
-	content.SampleSize = l.SampleSize
-	content.SampleSide = l.SampleSide
+func (s registrationSample) applyTo(content *Content) {
+	content.SharedFormNo = &s.SharedFormNo
+	content.SampleTypeID = s.SampleTypeID
+	content.SampleIdentity = &s.SampleIdentity
+	content.SampleRaw = s.SampleRaw
+	content.SampleProject = s.SampleProject
+	content.SampleModel = s.SampleModel
+	content.SampleSpec = s.SampleSpec
+	content.SampleSize = s.SampleSize
+	content.SampleSide = s.SampleSide
 }
 
 type registrationInput struct {
 	registrationEcho
-	InitialQty json.RawMessage `json:"initial_qty"`
-	Reason     *string         `json:"reason"`
+	TotalQty json.RawMessage `json:"form_total_qty"`
+	Reason   *string         `json:"reason"`
 }
 
 func (h HTTP) createRegistration(c *gin.Context) {
@@ -128,9 +156,9 @@ func (h HTTP) createRegistration(c *gin.Context) {
 		return
 	}
 	h.write(c, raw, 201, registrationWrite, func(r *Repository) (Mutation, error) {
-		lot, err := r.saveRegistration("", 0, in)
-		return Mutation{Lot: &lot}, err
-	}, func(m Mutation) any { return m.Lot })
+		form, err := r.saveRegistration("", 0, in)
+		return Mutation{Registration: &form}, err
+	}, func(m Mutation) any { return m.Registration })
 }
 
 func (h HTTP) updateRegistration(c *gin.Context) {
@@ -144,139 +172,176 @@ func (h HTTP) updateRegistration(c *gin.Context) {
 		return
 	}
 	h.write(c, raw, 200, registrationWrite, func(r *Repository) (Mutation, error) {
-		lot, err := r.saveRegistration(c.Param("id"), in.ExpectedVersion, in.registrationInput)
-		return Mutation{Lot: &lot}, err
-	}, func(m Mutation) any { return m.Lot })
+		form, err := r.saveRegistration(c.Param("id"), in.ExpectedVersion, in.registrationInput)
+		return Mutation{Registration: &form}, err
+	}, func(m Mutation) any { return m.Registration })
+}
+
+func (h HTTP) registration(c *gin.Context) {
+	if !query(c) {
+		return
+	}
+	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
+		return getRegistration(ctx, q, c.Param("id"))
+	})
+}
+
+func (h HTTP) registrations(c *gin.Context) {
+	if !query(c, "page", "page_size", "shared_form_no", "keyword") {
+		return
+	}
+	page, size, err := httpx.Pagination(c)
+	if err != nil {
+		httpx.Fail(c, err)
+		return
+	}
+	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
+		where := " WHERE 1=1"
+		args := []any{}
+		for _, name := range []string{"shared_form_no", "keyword"} {
+			if value := strings.TrimSpace(c.Query(name)); value != "" {
+				where += " AND f.shared_form_no LIKE ? ESCAPE '!'"
+				args = append(args, contains(value))
+			}
+		}
+		var total int
+		if err := q.GetContext(ctx, &total, q.Rebind(`SELECT COUNT(*) FROM form_registrations f`+where), args...); err != nil {
+			return nil, err
+		}
+		forms := []FormRegistration{}
+		args = append(args, size, (page-1)*size)
+		err := q.SelectContext(ctx, &forms, q.Rebind(`SELECT `+registrationColumns+registrationTable+where+
+			` ORDER BY f.created_at DESC,f.id DESC LIMIT ? OFFSET ?`), args...)
+		for i := range forms {
+			forms[i].deriveAllocation()
+		}
+		return httpx.NewPage(forms, total, page, size), err
+	})
+}
+
+func getRegistration(ctx context.Context, q store.Reader, id string) (FormRegistration, error) {
+	form, err := readOne[FormRegistration](ctx, q, `SELECT `+registrationColumns+registrationTable+` WHERE f.id=?`, id)
+	form.deriveAllocation()
+	return form, err
 }
 
 func getLot(ctx context.Context, q store.Reader, id string) (ProductLot, error) {
 	return readOne[ProductLot](ctx, q, `SELECT `+lotColumns+lotTable+` WHERE p.id=?`, id)
 }
 
-func registeredLot(ctx context.Context, q store.Reader, id, path string) (ProductLot, error) {
-	lot, err := getLot(ctx, q, id)
-	if err == nil && (lot.SampleTypeID == nil || lot.InitialQty == nil) {
-		err = invalid("form_registration_required", path)
+func registrationQuantity(raw json.RawMessage, field string) (int64, error) {
+	var qty *int64
+	if len(raw) == 0 {
+		return 0, invalid(field+"_required", field)
 	}
-	return lot, err
+	if err := json.Unmarshal(raw, &qty); err != nil || qty == nil {
+		return 0, invalid("invalid_"+field, field)
+	}
+	return *qty, validQuantity(qty, field)
 }
 
-func (r *Repository) saveRegistration(lotID string, expected int64, in registrationInput) (ProductLot, error) {
+func checkRegistrationEdit(id string, current, expected int64, reason *string) error {
+	if err := checkExpectedVersion(expected); err != nil {
+		return err
+	}
+	if expected != current {
+		return versionConflict(id, current)
+	}
+	if blank(reason) {
+		return invalid("reason_required", "reason")
+	}
+	return nil
+}
+
+func (r *Repository) saveRegistration(formID string, expected int64, in registrationInput) (FormRegistration, error) {
 	w := r.w
-	var lot, before ProductLot
-	create := lotID == ""
+	var form FormRegistration
+	var before any
+	create := formID == ""
+	action := "create"
 	if create {
-		lot = ProductLot{ID: id.New(), Version: 1, CreatedBy: w.Actor.ID, CreatedAt: w.Time}
+		form = FormRegistration{ID: id.New(), Version: 1, CreatedBy: w.Actor.ID, CreatedAt: w.Time}
 	} else {
-		if err := checkExpectedVersion(expected); err != nil {
-			return lot, err
-		}
 		var err error
-		lot, err = registeredLot(w.Context, w, lotID, "product_lot_id")
+		form, err = getRegistration(w.Context, w, formID)
 		if err != nil {
-			return lot, err
+			return form, err
 		}
-		if expected != lot.Version {
-			return lot, versionConflict(lot.ID, lot.Version)
+		if err = checkRegistrationEdit(formID, form.Version, expected, in.Reason); err != nil {
+			return form, err
 		}
-		if blank(in.Reason) {
-			return lot, invalid("reason_required", "reason")
-		}
-		before = lot
-		lot.Version++
+		before = form
+		form.Version++
+		action = "update"
 	}
 	if in.SharedFormNo.Set {
 		if blank(in.SharedFormNo.Value) {
-			return lot, invalid("form_no_required", "shared_form_no")
+			return form, invalid("form_no_required", "shared_form_no")
 		}
-		lot.SharedFormNo = strings.TrimSpace(*in.SharedFormNo.Value)
+		form.SharedFormNo = strings.TrimSpace(*in.SharedFormNo.Value)
 	}
-	if lot.SharedFormNo == "" {
-		return lot, invalid("form_no_required", "shared_form_no")
+	if form.SharedFormNo == "" {
+		return form, invalid("form_no_required", "shared_form_no")
 	}
 	if in.SampleTypeID.Set {
-		lot.SampleTypeID = in.SampleTypeID.Value
+		form.SampleTypeID = in.SampleTypeID.Value
 	}
-	if blank(lot.SampleTypeID) {
-		return lot, invalid("invalid_sample_type", "sample_type_id")
+	if blank(form.SampleTypeID) {
+		return form, invalid("invalid_sample_type", "sample_type_id")
 	}
 	var sample data.SampleType
-	err := w.GetContext(w.Context, &sample, w.Rebind(`SELECT `+sampleTypeColumns+` FROM sample_types WHERE id=?`), *lot.SampleTypeID)
+	err := w.GetContext(w.Context, &sample, w.Rebind(`SELECT `+sampleTypeColumns+` FROM sample_types WHERE id=?`), *form.SampleTypeID)
 	if err == sql.ErrNoRows {
-		return lot, invalid("invalid_sample_type", "sample_type_id")
+		return form, invalid("invalid_sample_type", "sample_type_id")
 	}
 	if err != nil {
-		return lot, err
+		return form, err
 	}
-	lot.SampleTypeSeqNo = &sample.SeqNo
-	lot.SampleIdentity, lot.SampleIdentityKey = sample.DrawingNo, sample.DrawingNo
-	lot.SampleModel, lot.SampleSpec, lot.SampleSize, lot.SampleSide = sample.Model, sample.Spec, sample.Size, sample.Side
+	form.SampleTypeSeqNo, form.SampleIdentity = &sample.SeqNo, sample.DrawingNo
+	form.SampleModel, form.SampleSpec, form.SampleSize, form.SampleSide = sample.Model, sample.Spec, sample.Size, sample.Side
 	if in.SampleRaw.Set {
-		lot.SampleRaw = in.SampleRaw.Value
+		form.SampleRaw = in.SampleRaw.Value
 	}
 	if in.SampleProject.Set {
-		lot.SampleProject = in.SampleProject.Value
+		form.SampleProject = in.SampleProject.Value
 	}
-	if err = lot.checkEcho(in.registrationEcho, ""); err != nil {
-		return lot, err
+	if err = form.checkEcho(in.registrationEcho, "", form.ID); err != nil {
+		return form, err
 	}
-	if len(in.InitialQty) != 0 {
-		var qty *int64
-		if err = json.Unmarshal(in.InitialQty, &qty); err != nil || qty == nil {
-			return lot, invalid("invalid_initial_qty", "initial_qty")
+	if create || len(in.TotalQty) != 0 {
+		form.TotalQty, err = registrationQuantity(in.TotalQty, "form_total_qty")
+		if err != nil {
+			return form, err
 		}
-		if err = validQuantity(qty, "initial_qty"); err != nil {
-			return lot, err
-		}
-		if lot.InitialQtyLocked && !sameValue(qty, lot.InitialQty) {
-			return lot, httpx.Conflict("初始数量已锁定", gin.H{
-				"reason": "initial_qty_locked", "product_lot_id": lot.ID, "initial_qty": lot.InitialQty,
+		if form.TotalQty < form.AllocatedQty {
+			return form, httpx.Validation("表单总数不能低于已分配量", gin.H{
+				"reason": "form_total_below_allocated_qty", "path": "form_total_qty", "form_registration_id": form.ID,
+				"form_total_qty": form.TotalQty, "allocated_qty": form.AllocatedQty,
 			})
 		}
-		lot.InitialQty = qty
 	}
-	if lot.InitialQty == nil {
-		return lot, invalid("initial_qty_required", "initial_qty")
-	}
+	form.deriveAllocation()
 	var existing string
-	err = w.GetContext(w.Context, &existing, w.Rebind(`SELECT id FROM product_lots WHERE shared_form_no=? AND id<>?`), lot.SharedFormNo, lot.ID)
+	err = w.GetContext(w.Context, &existing, w.Rebind(`SELECT id FROM form_registrations WHERE shared_form_no=? AND id<>?`), form.SharedFormNo, form.ID)
 	if err == nil {
-		return lot, httpx.Conflict("表单号已登记，请核对", gin.H{
-			"reason": "product_lot_exists", "product_lot_id": existing, "shared_form_no": lot.SharedFormNo,
+		return form, httpx.Conflict("表单号已登记，请核对", gin.H{
+			"reason": "form_registration_exists", "form_registration_id": existing, "shared_form_no": form.SharedFormNo,
 		})
 	}
 	if err != sql.ErrNoRows {
-		return lot, err
+		return form, err
 	}
 	if create {
-		_, err = w.NamedExecContext(w.Context, `INSERT INTO product_lots(id,shared_form_no,sample_identity,sample_identity_key,
-			sample_type_id,sample_raw,sample_project,sample_model,sample_spec,sample_size,sample_side,initial_qty,version,created_by,created_at)
-			VALUES(:id,:shared_form_no,:sample_identity,:sample_identity_key,:sample_type_id,:sample_raw,:sample_project,:sample_model,
-			:sample_spec,:sample_size,:sample_side,:initial_qty,:version,:created_by,:created_at)`, lot)
-		if err != nil {
-			return lot, err
-		}
-		return lot, w.Event("create", "product_lot", lot.ID, nil, lot, in.Reason)
+		_, err = w.NamedExecContext(w.Context, `INSERT INTO form_registrations
+			(id,shared_form_no,sample_type_id,sample_raw,sample_project,form_total_qty,version,created_by,created_at)
+			VALUES(:id,:shared_form_no,:sample_type_id,:sample_raw,:sample_project,:form_total_qty,:version,:created_by,:created_at)`, form)
+	} else {
+		_, err = w.NamedExecContext(w.Context, `UPDATE form_registrations SET shared_form_no=:shared_form_no,
+			sample_type_id=:sample_type_id,sample_raw=:sample_raw,sample_project=:sample_project,
+			form_total_qty=:form_total_qty,version=:version WHERE id=:id`, form)
 	}
-	_, err = w.NamedExecContext(w.Context, `UPDATE product_lots SET shared_form_no=:shared_form_no,sample_identity=:sample_identity,
-		sample_identity_key=:sample_identity_key,sample_type_id=:sample_type_id,sample_raw=:sample_raw,sample_project=:sample_project,
-		sample_model=:sample_model,sample_spec=:sample_spec,sample_size=:sample_size,sample_side=:sample_side,initial_qty=:initial_qty,
-		version=:version WHERE id=:id`, lot)
 	if err != nil {
-		return lot, err
+		return form, err
 	}
-	return lot, w.Event("update", "product_lot", lot.ID, before, lot, in.Reason)
-}
-
-func (r *Repository) lockInitialQuantity(lot *ProductLot) error {
-	if lot.InitialQtyLocked {
-		return nil
-	}
-	w := r.w
-	if _, err := w.ExecContext(w.Context, w.Rebind(`UPDATE product_lots SET initial_qty_locked=1 WHERE id=?`), lot.ID); err != nil {
-		return err
-	}
-	before := *lot
-	lot.InitialQtyLocked = true
-	return w.Event("lock_initial_qty", "product_lot", lot.ID, before, lot, nil)
+	return form, w.Event(action, "form_registration", form.ID, before, form, in.Reason)
 }

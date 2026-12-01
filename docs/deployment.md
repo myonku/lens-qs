@@ -45,6 +45,12 @@ docker compose run --rm --no-deps --entrypoint /app/migrate api -status
 2. 使用当前维护程序对经核对的目标执行 `-upgrade -target-fingerprint <fingerprint> -verified-backup <receipt>`。迁移从升级前的工序目录固化存量正常路线。将量测目录随新 API 发布，迁移完成后再启动并加载目录。
 3. 核对健康检查、工序目录、字段结构 `4` 和模板 `general-3`。协调前端调用方消费只读批次号、人员候选及组详情中的 `completion`。切换步骤和阶段验收分别记录。[后端维护](../backend/README.md) · [填报更新验收](inspection-entry-and-measurement-plan.md)
 
+## 0015 订单批次接入
+
+本阶段的后端和 HTTP 验收使用新建的 SQLite 及 PostgreSQL 库。正式切换使用独立空库执行 `-initialize`，再装载工序和样品目录。启动后的 `/healthz` 校验服务就绪，维护工具 `-status` 核对结构为 `0015`。含旧检验数据的库会被维护程序拒绝升级。
+
+前端提交表单总数后，调用该表单下的订单批次登记接口。填报候选切换到 `GET /api/v2/order-batches`，建组传入候选中的订单批次 ID。报表分别传入表单登记 ID 和订单批次 ID。 [接口契约](api.md#6-表单订单批次与工序组)
+
 ## 验证结果
 
 已校验服务器发布产物与清单一致，三个容器健康，正式库结构及空业务状态符合预期。已通过实际浏览器验证管理员登录、数据报表、质量录入、筛选汇总、表单追溯、用户管理和退出；最终直连检查无页面脚本或 HTTP 错误。结果保存在服务器 `browser-verification.json`。

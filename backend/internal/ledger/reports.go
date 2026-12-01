@@ -2,6 +2,7 @@ package ledger
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -114,20 +115,33 @@ func (h HTTP) diff(c *gin.Context) {
 }
 
 type domainEvent struct {
-	ID       int64   `db:"event_id"`
 	Entity   string  `db:"entity"`
 	EntityID string  `db:"entity_id"`
-	Action   string  `db:"action"`
 	After    *string `db:"after_json"`
 }
+
 type ReportGroup struct {
-	Group       Group     `json:"group"`
-	Submissions []Detail  `json:"submissions"`
-	Progress    Progress  `json:"progress"`
-	Subtotal    Aggregate `json:"subtotal"`
+	Group       Group       `json:"group"`
+	Submissions []Detail    `json:"submissions"`
+	Progress    Progress    `json:"progress"`
+	Completion  *Completion `json:"completion,omitempty"`
+	Subtotal    Aggregate   `json:"subtotal"`
+}
+
+type orderBatchReport struct {
+	Lot    *ProductLot   `json:"product_lot"`
+	Groups []ReportGroup `json:"groups"`
 }
 
 func (h HTTP) productReport(c *gin.Context) {
+	h.inspectionReport(c, false)
+}
+
+func (h HTTP) registrationReport(c *gin.Context) {
+	h.inspectionReport(c, true)
+}
+
+func (h HTTP) inspectionReport(c *gin.Context, byForm bool) {
 	if !query(c, "inspection_kind", "as_of", "through_event_id") {
 		return
 	}
@@ -139,29 +153,37 @@ func (h HTTP) productReport(c *gin.Context) {
 	at := c.Query("as_of")
 	if c.Request.URL.Query().Has("as_of") {
 		a := &at
-		if e := eventDate(new(*string), &a, "as_of"); e != nil {
-			httpx.Fail(c, e)
+		if err := eventDate(new(*string), &a, "as_of"); err != nil {
+			httpx.Fail(c, err)
 			return
 		}
 		at = *a
 	}
 	through := int64(0)
 	if c.Request.URL.Query().Has("through_event_id") {
-		var e error
-		through, e = strconv.ParseInt(c.Query("through_event_id"), 10, 64)
-		if e != nil || through < 1 || at == "" {
+		var err error
+		through, err = strconv.ParseInt(c.Query("through_event_id"), 10, 64)
+		if err != nil || through < 1 || at == "" {
 			httpx.Fail(c, httpx.BadRequest("事件上界需要有效 as_of 和正整数"))
 			return
 		}
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, s store.Snapshot) (any, error) {
-		// Compare against the persisted logical present, so a report returned
-		// during a wall-clock rollback can still be replayed verbatim.
-		if at != "" && at > s.AsofTime {
+		if at > s.AsofTime {
 			return nil, invalid("future_as_of", "as_of")
 		}
-		if _, e := getLot(ctx, q, c.Param("id")); e != nil {
-			return nil, e
+		formID, batchID := c.Param("id"), ""
+		if byForm {
+			if _, err := getRegistration(ctx, q, formID); err != nil {
+				return nil, err
+			}
+		} else {
+			batchID = formID
+			lot, err := getLot(ctx, q, batchID)
+			if err != nil {
+				return nil, err
+			}
+			formID = lot.RegistrationID
 		}
 		cutoff := at
 		if cutoff == "" {
@@ -172,124 +194,254 @@ func (h HTTP) productReport(c *gin.Context) {
 		}
 		boundary := through
 		if boundary > 0 {
-			var n int
-			if e := q.GetContext(ctx, &n, q.Rebind(`SELECT COUNT(*) FROM event_transactions WHERE domain=1 AND last_event_id=? AND created_at<=?`), boundary, cutoff); e != nil {
-				return nil, e
+			if err := store.Boundary(ctx, q, boundary, cutoff); err != nil {
+				return nil, err
 			}
-			if n != 1 {
-				return nil, invalid("invalid_history_boundary", "through_event_id")
-			}
-		} else {
-			if e := q.GetContext(ctx, &boundary, q.Rebind(`SELECT COALESCE(MAX(last_event_id),0) FROM event_transactions WHERE domain=1 AND created_at<=?`), cutoff); e != nil {
-				return nil, e
-			}
+		} else if err := q.GetContext(ctx, &boundary, q.Rebind(`SELECT COALESCE(MAX(last_event_id),0)
+			FROM event_transactions WHERE domain=1 AND created_at<=?`), cutoff); err != nil {
+			return nil, err
 		}
-		events := []domainEvent{}
-		sqlQuery := `SELECT e.event_id,e.entity,e.entity_id,e.action,e.after_json FROM business_events e JOIN event_transactions t ON t.id=e.transaction_id WHERE t.domain=1 AND e.event_id<=? AND e.created_at<=? AND ((e.entity='product_lot' AND e.entity_id=?) OR (e.entity='operation_group' AND e.entity_id IN (SELECT id FROM operation_groups WHERE product_lot_id=?)) OR (e.entity='submission' AND e.entity_id IN (SELECT ss.id FROM inspection_submissions ss JOIN operation_groups gg ON gg.id=ss.operation_group_id WHERE gg.product_lot_id=?))) ORDER BY e.event_id`
-		if e := q.SelectContext(ctx, &events, q.Rebind(sqlQuery), boundary, cutoff, c.Param("id"), c.Param("id"), c.Param("id")); e != nil {
-			return nil, e
+		return replayInspectionReport(ctx, q, formID, batchID, kind, cutoff, boundary, s.HistoryStartedAt)
+	})
+}
+
+func replayInspectionReport(ctx context.Context, q store.Reader, formID, batchID, kind, cutoff string, boundary int64, started *string) (gin.H, error) {
+	scope := "p.form_registration_id=?"
+	args := []any{formID}
+	if batchID != "" {
+		scope += " AND p.id=?"
+		args = append(args, batchID)
+	}
+	query := `WITH scoped_batches AS (SELECT p.id FROM product_lots p WHERE ` + scope + `),
+		scoped_groups AS (SELECT g.id FROM operation_groups g JOIN scoped_batches b ON b.id=g.product_lot_id)
+		SELECT e.entity,e.entity_id,e.after_json FROM business_events e JOIN event_transactions t ON t.id=e.transaction_id
+		WHERE t.domain=1 AND e.event_id<=? AND e.created_at<=? AND (
+			(e.entity='form_registration' AND e.entity_id=?) OR
+			(e.entity='order_batch' AND e.entity_id IN (SELECT id FROM scoped_batches)) OR
+			(e.entity='operation_group' AND e.entity_id IN (SELECT id FROM scoped_groups)) OR
+			(e.entity='submission' AND e.entity_id IN (
+				SELECT s.id FROM inspection_submissions s JOIN scoped_groups g ON g.id=s.operation_group_id
+			))
+		) ORDER BY e.event_id`
+	events := []domainEvent{}
+	args = append(args, boundary, cutoff, formID)
+	if err := q.SelectContext(ctx, &events, q.Rebind(query), args...); err != nil {
+		return nil, err
+	}
+	var form *FormRegistration
+	batches := map[string]*orderBatchReport{}
+	groups := map[string]Group{}
+	subs := map[string]Submission{}
+	for _, event := range events {
+		if event.After == nil {
+			continue
 		}
-		var lot *ProductLot
-		groups := map[string]Group{}
-		subs := map[string]Submission{}
-		for _, ev := range events {
-			if ev.After == nil {
-				continue
+		var target any
+		switch event.Entity {
+		case "form_registration":
+			form = &FormRegistration{}
+			target = form
+		case "order_batch":
+			lot := &ProductLot{}
+			batches[event.EntityID] = &orderBatchReport{Lot: lot, Groups: []ReportGroup{}}
+			target = lot
+		case "operation_group":
+			var group Group
+			if err := json.Unmarshal([]byte(*event.After), &group); err != nil {
+				return nil, err
 			}
-			switch ev.Entity {
-			case "product_lot":
-				var l ProductLot
-				if e := json.Unmarshal([]byte(*ev.After), &l); e != nil {
-					return nil, e
-				}
-				lot = &l
-			case "operation_group":
-				var g Group
-				if e := json.Unmarshal([]byte(*ev.After), &g); e != nil {
-					return nil, e
-				}
-				groups[g.ID] = g
-			case "submission":
-				var sub Submission
-				if e := json.Unmarshal([]byte(*ev.After), &sub); e != nil {
-					return nil, e
-				}
+			if kind == "ALL" || group.Kind == kind {
+				groups[group.ID] = group
+			}
+		case "submission":
+			var sub Submission
+			if err := json.Unmarshal([]byte(*event.After), &sub); err != nil {
+				return nil, err
+			}
+			if kind == "ALL" || sub.Kind == kind {
 				subs[sub.ID] = sub
 			}
 		}
-		if lot == nil {
-			return nil, httpx.NotFound("该时点生产批不存在")
-		}
-		ordered := []Group{}
-		for _, g := range groups {
-			if kind == "ALL" || g.Kind == kind {
-				ordered = append(ordered, g)
+		if target != nil {
+			if err := json.Unmarshal([]byte(*event.After), target); err != nil {
+				return nil, err
 			}
 		}
-		sort.Slice(ordered, func(i, j int) bool {
-			a, b := ordered[i], ordered[j]
-			if a.OperationCode != b.OperationCode {
-				return a.OperationCode < b.OperationCode
+	}
+	if form == nil {
+		return nil, httpx.NotFound("该时点表单登记不存在")
+	}
+	if batchID != "" && batches[batchID] == nil {
+		return nil, httpx.NotFound("该时点订单批次不存在")
+	}
+	orderedBatches := make([]*orderBatchReport, 0, len(batches))
+	for _, batch := range batches {
+		batch.Lot.registrationSample = form.registrationSample
+		orderedBatches = append(orderedBatches, batch)
+	}
+	sort.Slice(orderedBatches, func(i, j int) bool {
+		a, b := orderedBatches[i].Lot.OrderBatchNo, orderedBatches[j].Lot.OrderBatchNo
+		if len(a) != len(b) {
+			return len(a) < len(b)
+		}
+		return a < b
+	})
+	orderedGroups := make([]Group, 0, len(groups))
+	lotsByGroup := make(map[string]*ProductLot, len(groups))
+	for _, group := range groups {
+		batch := batches[group.LotID]
+		if batch == nil {
+			return nil, fmt.Errorf("missing order batch event for group %s", group.ID)
+		}
+		lotsByGroup[group.ID] = batch.Lot
+		orderedGroups = append(orderedGroups, group)
+	}
+	sort.Slice(orderedGroups, func(i, j int) bool {
+		a, b := orderedGroups[i], orderedGroups[j]
+		if a.OperationCode != b.OperationCode {
+			return a.OperationCode < b.OperationCode
+		}
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		return a.ID < b.ID
+	})
+	selected := make([]Submission, 0, len(subs))
+	for _, sub := range subs {
+		if sub.GroupID != nil {
+			selected = append(selected, sub)
+		}
+	}
+	sort.Slice(selected, func(i, j int) bool {
+		a, b := selected[i], selected[j]
+		if a.CreatedAt != b.CreatedAt {
+			return a.CreatedAt > b.CreatedAt
+		}
+		return a.ID > b.ID
+	})
+	ds, err := details(ctx, q, selected, snapshotNow(cutoff), lotsByGroup)
+	if err != nil {
+		return nil, err
+	}
+	byGroup := map[string][]Detail{}
+	for _, detail := range ds {
+		id := *detail.Submission.GroupID
+		byGroup[id] = append(byGroup[id], detail)
+	}
+	included := []string{}
+	type operationKind struct{ id, kind string }
+	formRows := map[operationKind][]statRow{}
+	bucketOrder := []operationKind{}
+	for _, group := range orderedGroups {
+		items := byGroup[group.ID]
+		if items == nil {
+			items = []Detail{}
+		}
+		progress := Progress{Registered: len(items)}
+		rows := []statRow{}
+		for _, detail := range items {
+			if detail.Submission.State == "CANCELLED" {
+				progress.Cancelled++
+				continue
 			}
-			if a.Kind != b.Kind {
-				return a.Kind < b.Kind
+			progress.Active++
+			if !detail.Derived.Complete {
+				progress.Incomplete++
 			}
-			return a.ID < b.ID
-		})
-		selected := []Submission{}
-		for _, sub := range subs {
-			if sub.GroupID != nil && (kind == "ALL" || sub.Kind == kind) {
-				selected = append(selected, sub)
+			counts := detail.Revision.Content.Counts
+			rows = append(rows, statRow{Total: counts.Total, Qualified: counts.Qualified, Defect: counts.Defect})
+			included = append(included, detail.Revision.ID)
+		}
+		subtotal, err := aggregateRows(rows, map[string]*string{"operation_id": &group.OperationID, "inspection_kind": &group.Kind})
+		if err != nil {
+			return nil, err
+		}
+		batch := batches[group.LotID]
+		batch.Groups = append(batch.Groups, ReportGroup{Group: group, Submissions: items, Progress: progress, Subtotal: subtotal})
+		if batchID == "" {
+			key := operationKind{group.OperationID, group.Kind}
+			if _, seen := formRows[key]; !seen {
+				bucketOrder = append(bucketOrder, key)
+			}
+			formRows[key] = append(formRows[key], rows...)
+		}
+	}
+	if kind != "SAMPLING" {
+		for _, batch := range orderedBatches {
+			if err := reportCompletion(ctx, q, batch); err != nil {
+				return nil, err
 			}
 		}
-		sort.Slice(selected, func(i, j int) bool {
-			a, b := selected[i], selected[j]
-			if a.CreatedAt != b.CreatedAt {
-				return a.CreatedAt > b.CreatedAt
-			}
-			return a.ID > b.ID
-		})
-		ds, e := details(ctx, q, selected, snapshotNow(cutoff), lot)
-		if e != nil {
-			return nil, e
+	}
+	sort.Strings(included)
+	result := gin.H{
+		"form_registration": form, "as_of": cutoff, "through_event_id": boundary, "history_started_at": started,
+		"included_revision_ids": included, "notes": []string{"各工序及检验类型独立汇总"},
+	}
+	if batchID != "" {
+		result["product_lot"] = batches[batchID].Lot
+		result["groups"] = batches[batchID].Groups
+		return result, nil
+	}
+	summary := make([]Aggregate, 0, len(bucketOrder))
+	for _, key := range bucketOrder {
+		subtotal, err := aggregateRows(formRows[key], map[string]*string{"operation_id": &key.id, "inspection_kind": &key.kind})
+		if err != nil {
+			return nil, err
 		}
-		byGroup := map[string][]Detail{}
-		for _, d := range ds {
-			byGroup[*d.Submission.GroupID] = append(byGroup[*d.Submission.GroupID], d)
+		summary = append(summary, subtotal)
+	}
+	result["order_batches"] = orderedBatches
+	result["summary"] = summary
+	return result, nil
+}
+
+func reportCompletion(ctx context.Context, q store.Reader, batch *orderBatchReport) error {
+	hasNormal := false
+	for _, entry := range batch.Groups {
+		if entry.Group.Kind == "NORMAL" {
+			hasNormal = true
+			break
 		}
-		result := []ReportGroup{}
-		included := []string{}
-		for _, g := range ordered {
-			items := byGroup[g.ID]
-			if items == nil {
-				items = []Detail{}
-			}
-			p := Progress{Registered: len(items)}
-			rows := []statRow{}
-			for _, d := range items {
-				if d.Submission.State == "CANCELLED" {
-					p.Cancelled++
-				} else {
-					p.Active++
-					if !d.Derived.Complete {
-						p.Incomplete++
-					}
-					rows = append(rows, statRow{Total: d.Revision.Content.Counts.Total, Qualified: d.Revision.Content.Counts.Qualified, Defect: d.Revision.Content.Counts.Defect})
-					included = append(included, d.Revision.ID)
+	}
+	if !hasNormal {
+		return nil
+	}
+	// Route steps are pinned before the order batch's first normal group.
+	route, err := loadRouteSteps(ctx, q, *batch.Lot)
+	if err != nil {
+		return err
+	}
+	for _, entry := range batch.Groups {
+		if entry.Group.Kind != "NORMAL" {
+			continue
+		}
+		if step := route.find(entry.Group.OperationID); step != nil {
+			step.group = entry.Group
+			for _, detail := range entry.Submissions {
+				if detail.Submission.State == "ACTIVE" {
+					counts := detail.Revision.Content.Counts
+					step.quantities.add(nullableQuantity(counts.Total), nullableQuantity(counts.Qualified))
 				}
 			}
-			subtotal, e := aggregateRows(rows, map[string]*string{"operation_id": &g.OperationID, "inspection_kind": &g.Kind})
-			if e != nil {
-				return nil, e
-			}
-			result = append(result, ReportGroup{g, items, p, subtotal})
 		}
-		sort.Strings(included)
-		return gin.H{"product_lot": lot, "groups": result, "as_of": cutoff, "through_event_id": boundary, "history_started_at": s.HistoryStartedAt, "included_revision_ids": included, "notes": []string{"各工序及类型独立；不提供全流程良率或实物流向"}}, nil
-	})
+	}
+	for i := range batch.Groups {
+		entry := &batch.Groups[i]
+		entry.Completion = route.completion(entry.Group)
+	}
+	return nil
 }
+
+func nullableQuantity(value *int64) sql.NullInt64 {
+	if value == nil {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: *value, Valid: true}
+}
+
 func (h HTTP) operationReport(c *gin.Context) {
-	if !query(c, "from", "to", "date_basis", "product_lot_id", "inspection_kind", "page", "page_size") {
+	if !query(c, "from", "to", "date_basis", "product_lot_id", "order_batch_id", "order_batch_no", "form_registration_id", "shared_form_no", "inspection_kind", "page", "page_size") {
 		return
 	}
 	if !c.Request.URL.Query().Has("from") || !c.Request.URL.Query().Has("to") {
@@ -324,7 +476,7 @@ func (h HTTP) operationReport(c *gin.Context) {
 		sf.Stats = true
 		sf.Page = 1
 		sf.Size = 100000000
-		by, _ := groupBy("product_lot_id,inspection_kind", sf.Kind == "ALL")
+		by, _ := groupBy("form_registration_id,order_batch_id,inspection_kind", sf.Kind == "ALL")
 		summary, e := summary(ctx, q, sf, s, by)
 		if e != nil {
 			return nil, e
@@ -347,15 +499,18 @@ func (h HTTP) operationReport(c *gin.Context) {
 		}
 		type listing struct {
 			Detail
-			LotID      string `json:"product_lot_id"`
-			Shared     string `json:"shared_form_no"`
-			Identity   string `json:"sample_identity"`
-			RevisionID string `json:"listing_revision_id"`
+			LotID          string `json:"product_lot_id"`
+			OrderBatchID   string `json:"order_batch_id"`
+			OrderBatchNo   string `json:"order_batch_no"`
+			RegistrationID string `json:"form_registration_id"`
+			Shared         string `json:"shared_form_no"`
+			Identity       string `json:"sample_identity"`
+			RevisionID     string `json:"listing_revision_id"`
 		}
 		items := []listing{}
 		for _, d := range l.Items {
 			lot := d.Lot
-			items = append(items, listing{d, lot.ID, lot.SharedFormNo, lot.SampleIdentity, d.Revision.ID})
+			items = append(items, listing{d, lot.ID, lot.ID, lot.OrderBatchNo, lot.RegistrationID, lot.SharedFormNo, lot.SampleIdentity, d.Revision.ID})
 		}
 		return gin.H{"operation": op, "items": items, "total": l.Total, "page": l.Page, "page_size": l.Size, "summary": rangeSummary, "active_count": counts.Active, "cancelled_count": counts.Cancelled, "incomplete_count": counts.Incomplete, "unknown_day_count": l.Unknown, "date_basis": f.Basis, "from": v.Get("from"), "to": v.Get("to"), "as_of": s.AsofTime, "through_event_id": s.AsofEventID}, nil
 	})
@@ -406,7 +561,7 @@ func (h HTTP) audit(c *gin.Context) {
 		httpx.Fail(c, e)
 		return
 	}
-	entities := map[string]bool{"product_lot": true, "operation_group": true, "submission": true, "pass_rate_target": true, "person_candidate": true, "user": true, "dict_item": true, "sample_cache": true, "auth": true}
+	entities := map[string]bool{"form_registration": true, "order_batch": true, "product_lot": true, "operation_group": true, "submission": true, "pass_rate_target": true, "person_candidate": true, "user": true, "dict_item": true, "sample_cache": true, "auth": true}
 	if c.Request.URL.Query().Has("entity") && !entities[c.Query("entity")] {
 		httpx.Fail(c, httpx.BadRequest("非法 entity"))
 		return
@@ -453,7 +608,8 @@ func (h HTTP) audit(c *gin.Context) {
 	})
 }
 func (h HTTP) saveActions(c *gin.Context) {
-	if !query(c, "metric", "by", "from", "to", "product_lot_id", "operation_id", "inspection_kind", "saved_by", "page", "page_size") {
+	scope := []string{"product_lot_id", "order_batch_id", "order_batch_no", "form_registration_id", "shared_form_no", "operation_id"}
+	if !query(c, append(scope, "metric", "by", "from", "to", "inspection_kind", "saved_by", "page", "page_size")...) {
 		return
 	}
 	if c.DefaultQuery("by", "saved_by") != "saved_by" {
@@ -486,13 +642,25 @@ func (h HTTP) saveActions(c *gin.Context) {
 		if e := q.SelectContext(ctx, &events, q.Rebind(`SELECT e.actor_id,e.entity_id,e.after_json FROM business_events e JOIN event_transactions t ON t.id=e.transaction_id AND t.domain=1`+where), args...); e != nil {
 			return nil, e
 		}
-		var groups []Group
-		if e := q.SelectContext(ctx, &groups, `SELECT * FROM operation_groups`); e != nil {
-			return nil, e
+		var conditions []string
+		var groupArgs []any
+		for _, name := range scope {
+			if v.Has(name) {
+				conditions = append(conditions, filterColumns[name]+"=?")
+				groupArgs = append(groupArgs, v.Get(name))
+			}
 		}
-		gm := map[string]Group{}
-		for _, g := range groups {
-			gm[g.ID] = g
+		matchingGroups := map[string]bool{}
+		if len(conditions) > 0 {
+			var ids []string
+			query := `SELECT g.id FROM operation_groups g JOIN product_lots p ON p.id=g.product_lot_id
+				JOIN form_registrations f ON f.id=p.form_registration_id WHERE ` + strings.Join(conditions, " AND ")
+			if err := q.SelectContext(ctx, &ids, q.Rebind(query), groupArgs...); err != nil {
+				return nil, err
+			}
+			for _, id := range ids {
+				matchingGroups[id] = true
+			}
 		}
 		type workloadItem struct {
 			SavedBy  string `json:"saved_by"`
@@ -510,17 +678,8 @@ func (h HTTP) saveActions(c *gin.Context) {
 			if f.Kind != "ALL" && sub.Kind != f.Kind {
 				continue
 			}
-			if v.Has("product_lot_id") || v.Has("operation_id") {
-				if sub.GroupID == nil {
-					continue
-				}
-				g := gm[*sub.GroupID]
-				if v.Has("product_lot_id") && g.LotID != v.Get("product_lot_id") {
-					continue
-				}
-				if v.Has("operation_id") && g.OperationID != v.Get("operation_id") {
-					continue
-				}
+			if len(conditions) > 0 && (sub.GroupID == nil || !matchingGroups[*sub.GroupID]) {
+				continue
 			}
 			key := ev.Actor + "\x00" + sub.Kind
 			if buckets[key] == nil {

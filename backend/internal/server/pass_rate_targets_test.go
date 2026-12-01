@@ -148,7 +148,7 @@ func TestPassRateTargetsByInspectionKind(t *testing.T) {
 	f.call("PATCH", path, `{"expected_version":2,"patch":{"counts":{"qualified_qty":1}}}`, 200)
 	assertReason(get("NORMAL")[combined.ID].Actual, "incomparable_counts")
 	f.call("POST", path+"/cancel", `{"expected_version":3,"reason":"作废"}`, 200)
-	f.call("PATCH", "/form-registrations/"+first.ID, `{"expected_version":1,"sample_type_id":"sample-type-06","reason":"复核目录身份"}`, 200)
+	f.call("PATCH", "/form-registrations/"+first.RegistrationID, `{"expected_version":2,"sample_type_id":"sample-type-06","reason":"复核目录身份"}`, 200)
 	current = get("NORMAL")
 	assertReason(current[singleton.ID].Actual, "no_records")
 	if a := current[combined.ID].Actual; a.Rate == nil || *a.Rate != 80.91 {

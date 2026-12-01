@@ -81,10 +81,7 @@ func TestUpgradeFromThirteenPreservesInspectionData(t *testing.T) {
 	if err != nil || restored.DataDigest != before.DataDigest {
 		t.Fatal("restored v13 data differs", err)
 	}
-	if err = Upgrade(ctx, target, driver, restored.Fingerprint); err != nil {
-		t.Fatal(err)
-	}
-	if err = CheckReady(ctx, target, driver); err != nil {
+	if _, err = migrate(ctx, target, driver, 14, true, restored.DataDigest); err != nil {
 		t.Fatal(err)
 	}
 	if target != source {
@@ -124,5 +121,11 @@ func TestUpgradeFromThirteenPreservesInspectionData(t *testing.T) {
 	var counter string
 	if err = target.Get(&counter, `SELECT batch_no_counter FROM operation_groups WHERE id='arc'`); err != nil || counter != "0" {
 		t.Fatal("legacy labels should start a fresh counter", counter, err)
+	}
+	if err = Upgrade(ctx, target, driver, after.Fingerprint); err == nil {
+		t.Fatal("order batch schema upgrade accepted a populated inspection database")
+	}
+	if kept, err := Inspect(ctx, target, driver); err != nil || kept.Fingerprint != after.Fingerprint {
+		t.Fatal("rejected order batch upgrade changed the database", err)
 	}
 }

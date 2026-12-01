@@ -16,8 +16,10 @@ import (
 type exportRecord struct {
 	OperationID    string  `db:"operation_id"`
 	OperationLabel string  `db:"operation_label"`
+	Kind           string  `db:"inspection_kind"`
 	FormNo         string  `db:"form_no"`
 	SampleIdentity string  `db:"sample_identity"`
+	OrderBatchNo   *string `db:"order_batch_no"`
 	BatchNo        *string `db:"batch_no"`
 	BatchNoSource  string  `db:"batch_no_source"`
 	ContentJSON    string  `db:"content_json"`
@@ -65,8 +67,8 @@ func (h HTTP) exportSubmissions(c *gin.Context) {
 			args = append(args, f.Size, (f.Page-1)*f.Size)
 		}
 		return q.SelectContext(ctx, &records, q.Rebind(`SELECT COALESCE(g.operation_id,'') operation_id,
-			COALESCE(g.operation_label,'未归组') operation_label, COALESCE(p.shared_form_no,'') form_no,
-			COALESCE(p.sample_identity,'') sample_identity, s.batch_no, s.batch_no_source, r.content_json`+joined+where+order), args...)
+			COALESCE(g.operation_label,'未归组') operation_label, s.inspection_kind, COALESCE(f.shared_form_no,'') form_no,
+			COALESCE(t.drawing_no,'') sample_identity, p.order_batch_no, s.batch_no, s.batch_no_source, r.content_json`+joined+where+order), args...)
 	})
 	if err != nil {
 		httpx.Fail(c, store.StorageError(err))
@@ -100,7 +102,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 	if len(records) == 0 {
 		return book.SetSheetName("Sheet1", "无匹配数据")
 	}
-	headers := []string{"表单号", "样品型号", "检验批次", "检验时间", "检验总数", "合格品", "不合格品"}
+	headers := []string{"表单号", "样品型号", "订单批次号", "检验批次", "检验时间", "检验总数", "合格品", "不合格品"}
 	for _, defect := range formfields.DefectGroups {
 		headers = append(headers, defect.Label)
 	}
@@ -125,18 +127,30 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 	if err != nil {
 		return err
 	}
-	groups := map[string][]exportRecord{}
-	var order []string
+	type sheetKey struct{ operationID, kind string }
+	groups := map[sheetKey][]exportRecord{}
+	sheetsPerOperation := map[string]int{}
+	var order []sheetKey
 	for _, record := range records {
-		if _, ok := groups[record.OperationID]; !ok {
-			order = append(order, record.OperationID)
+		key := sheetKey{record.OperationID, record.Kind}
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+			sheetsPerOperation[key.operationID]++
 		}
-		groups[record.OperationID] = append(groups[record.OperationID], record)
+		groups[key] = append(groups[key], record)
 	}
 	used := map[string]bool{}
-	for i, id := range order {
-		group := groups[id]
-		sheet := exportSheetName(group[0].OperationLabel, used)
+	for i, key := range order {
+		group := groups[key]
+		label := group[0].OperationLabel
+		if sheetsPerOperation[key.operationID] > 1 {
+			if key.kind == "NORMAL" {
+				label += " 正常"
+			} else {
+				label += " 抽检"
+			}
+		}
+		sheet := exportSheetName(label, used)
 		var err error
 		if i == 0 {
 			err = book.SetSheetName("Sheet1", sheet)
@@ -155,7 +169,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 			switch name {
 			case "B":
 				width = max(width, 26)
-			case "D":
+			case "E":
 				width = max(width, 24)
 			case lastCol:
 				width = max(width, 36)
@@ -195,7 +209,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 			}
 			contents[j] = rev.Content
 		}
-		if err := writeDataRow(2, []any{"总计", "-", "-", "-"}, contents, "", ""); err != nil {
+		if err := writeDataRow(2, []any{"总计", "-", "-", "-", "-"}, contents, "", ""); err != nil {
 			return err
 		}
 		for j, record := range group {
@@ -208,7 +222,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 			if inspected == nil {
 				inspected = content.InspectedDate
 			}
-			identity := []any{record.FormNo, model, cellText(record.BatchNo), cellText(inspected)}
+			identity := []any{record.FormNo, model, cellText(record.OrderBatchNo), cellText(record.BatchNo), cellText(inspected)}
 			source := "历史"
 			if record.BatchNoSource == "AUTO" {
 				source = "自动"

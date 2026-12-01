@@ -1,6 +1,6 @@
 # 无纸化检验台账 v2 — API 契约
 
-修订日期为 2026-11-26。接口依据[需求](requirements.md)、[系统设计](design.md)、[公共设计](common-design.md)及[字段目录](fields.md)。表单号登记与工序合格率目标的本地验收范围见[实施规格](form-registration-and-pass-rate-targets.md)。
+修订日期为 2026-12-01。接口依据[需求](requirements.md)、[系统设计](design.md)、[公共设计](common-design.md)及[字段目录](fields.md)。表单、订单批次及检验追溯的验收范围见[阶段计划](order-batch-registration-plan.md)。
 
 ## 1. 协议与通用约定
 
@@ -23,7 +23,7 @@ JSON 使用 UTF-8、snake_case。请求 `Content-Type: application/json`。成�
 | HTTP | code                    | 使用范围                                                          |
 | ---- | ----------------------- | ----------------------------------------------------------------- |
 | 200  | ok                      | 查询、修改、动作、共享目录按键维护                                |
-| 201  | ok                      | 新建生产批、组、单据、用户，批量新建                              |
+| 201  | ok                      | 新建表单、订单批次、组、单据、用户，批量新建                              |
 | 400  | bad_request             | 非法 JSON/类型、未知字段、未知/重复查询参数、缺控制字段、非法分页 |
 | 401  | unauthorized            | 未登录、会话过期/撤销、停用账户、登录失败                         |
 | 403  | forbidden               | 非管理员管理账户、只读账户填报、工序或检验类型越权写入            |
@@ -47,7 +47,7 @@ Cookie 默认 sid、HttpOnly、Path=/、SameSite=Lax，HTTPS 使用 Secure；也
 
 ### 1.3 写入幂等与并发
 
-生产批、工序组、检验单、合格率目标和人员候选的写请求携带调用方生成的非空 `X-Idempotency-Key`。作用域为系统用户，默认成功结果保留 24 小时。每个键仅用于同一方法、实际路径和原始请求体。
+表单、订单批次、工序组、检验单、合格率目标和人员候选的写请求携带调用方生成的非空 `X-Idempotency-Key`。作用域为系统用户，默认成功结果保留 24 小时。每个键仅用于同一方法、实际路径和原始请求体。
 
 指纹绑定方法、实际路径、原始 UTF-8 正文和当前账户类型。同键同指纹回放首次成功 HTTP/正文并返回 `X-Idempotent-Replay: true`；同键不同请求409 idempotency_key_reused。并发原键等待后回放或返回409 request_in_progress；503/断线可原键原文重试。非2xx不缓存成功结果，修改请求内容使用新键。
 
@@ -80,8 +80,7 @@ quantity 最大9007199254740991，单值和聚合必须精确；聚合超出该�
 | batch_no_read_only                           | 400  | 写请求携带了只读 `batch_no`，返回 path |
 | admin_required                               | 403  | 登记、目标和候选配置须由管理员维护 |
 | read_only                                    | 403  | 当前账户的填报只读标记已启用                      |
-| product_lot_exists                           | 409  | 登记表单号冲突，返回 product_lot_id 与 shared_form_no |
-| initial_qty_locked                           | 409  | 初始数量已锁定，返回 product_lot_id 与 initial_qty |
+| form_registration_exists                    | 409  | 表单号冲突，返回 form_registration_id 和 shared_form_no |
 | pass_rate_target_exists                      | 409  | 同工序同类型已配置相同成员集合，返回 target_id     |
 | operation_group_exists                       | 409  | operation_group_id                                |
 | previous_operation_required                  | 409  | 正常检验须先建立或填报该批路线规定的前序，返回前序工序 ID、名称及已有组 ID |
@@ -97,10 +96,12 @@ quantity 最大9007199254740991，单值和聚合必须精确；聚合超出该�
 | invalid_person_format                       | 422  | 人名须用半角空格分隔，返回 path |
 | operation_outside_normal_route              | 422  | 所选工序未列入该生产批的正常路线 |
 | sampling_loss_forbidden                      | 422  | path；抽检不能填写LOSS                            |
-| form_registration_required                   | 422  | 需要关联已完成登记的生产批或工序组                |
-| form_registration_mismatch                   | 422  | 提交资料与登记不一致，返回 path 与 product_lot_id |
+| form_registration_required                   | 422  | 需要关联订单批次下的工序组                |
+| form_registration_mismatch                   | 422  | 提交资料与登记不一致，返回 path 和 form_registration_id |
 | invalid_sample_type                          | 422  | 样品类型 ID 须来自完整图纸目录                    |
-| total_qty_exceeds_initial_qty                | 422  | 工序累计总数超过生产批初始数量                    |
+| form_total_below_allocated_qty               | 422  | 表单总量低于当前已分配量，返回拟议总量和已分配量 |
+| order_batch_exceeds_remaining_qty             | 422  | 新增或改量超过表单配额，返回拟议批次量、已分配量及剩余量 |
+| total_qty_exceeds_order_batch_qty             | 422  | 正常工序累计检验总数超过订单批次数量，返回订单、累计量及工序范围 |
 | total_qty_exceeds_previous_operation_qualified_qty | 422 | 正常检验累计总数超过前序已提交的有效合格数，ARC 后两支路按合计校验 |
 | history_unavailable                          | 422  | history_started_at                                |
 | invalid_history_boundary                     | 422  | 非完整事务边界、上界不属于截止视图                |
@@ -112,7 +113,8 @@ quantity 最大9007199254740991，单值和聚合必须精确；聚合超出该�
 | 名称           | 字段                                                                                                                                                                             |
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | User           | id,username,display_name,employee_no,department,operation_id,operation_ids,is_admin,is_read_only,account_type,status,created_at,updated_at                                          |
-| ProductLot     | id,shared_form_no,sample_type_id,sample_type_seq_no,sample_identity,sample_identity_key,sample_raw,sample_project,sample_model,sample_spec,sample_size,sample_side,initial_qty,initial_qty_locked,version,created_by,created_at |
+| FormRegistration | form_registration_id,shared_form_no,sample_type_id,sample_type_seq_no,sample_identity,sample_raw,sample_project,sample_model,sample_spec,sample_size,sample_side,form_total_qty,allocated_qty,remaining_qty,allocation_status,version,created_by,created_at |
+| ProductLot     | order_batch_id,form_registration_id,order_batch_no,order_batch_qty,version,created_by,created_at 和表单的表单号及共享样品资料 |
 | OperationGroup | id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,close_kind?,version,created_by,created_at |
 | Submission     | id,operation_group_id,batch_no,batch_no_source,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at,cancelled_by,cancelled_at,cancel_reason |
 | Revision       | id,submission_id,revision_no,base_revision_id,template_version,content_schema_version,content,saved_by,saved_actor_name,saved_at,reason                                          |
@@ -138,7 +140,7 @@ Submission 的状态为 `ACTIVE` 或 `CANCELLED`。工序组 ID 和取消元信�
 | quantity_changes                                                               | array             | 每项kind、direction、quantity、reason、occurred_date、occurred_at                  |
 | remark                                                                         | string/null       | 单据备注                                                                           |
 
-新建省略可空表头字段视为 null，省略数组为 `[]`，省略 counts 为三项 null。正式保存时后端从 ProductLot 写入表单号与样品资料。旧单归组时，以登记资料作为新版本的样品信息，旧版仍可查询。当前详情的同名字段随登记更新，修订接口返回各次保存时的字段值。
+新建省略可空表头字段视为 null，省略数组为 `[]`，省略 counts 为三项 null。正式保存时后端由订单批次关联的表单写入表单号和样品资料。旧单归组时，以登记资料作为新版本的样品信息，旧版仍可查询。当前详情的同名字段随登记更新，修订接口返回各次保存时的字段值。
 
 PATCH 的 patch 对象递归合并：不传保持；标量null清未知；counts:null清三项，counts:{}不改；lines/quantity_changes不传保持、[]清空、null报400。数组元素作为完整新行，不继承旧seq或条目ID。defects为嵌套类别/表面对象；行内省略格、类别或defects为未知格集合，不是零；defects:null视为全未知。只读条目ID不能写入。
 
@@ -181,25 +183,25 @@ issues元素为 `{code,severity,path,message}`，severity固定warning。资料�
 
 ### 2.5 详情结果 Detail
 
-所有单据详情与保存成功 data 均含 `submission`、`current_revision`、`derived` 和 `issues`。已归组的详情还含 `product_lot`。列表、详情和取消响应以当前登记投影样品字段，`current_revision.id` 仍指向实际保存的内容版本。历史工序组中的详情使用对应时点的登记。
+所有单据详情与保存成功 data 均含 `submission`、`current_revision`、`derived` 和 `issues`。已归组的详情还含订单批次对象 `product_lot`。列表和详情以当前登记投影样品字段，`current_revision.id` 仍指向实际保存的内容版本。历史工序组中的详情使用对应时点的登记。
 
 ```json
 {
   "product_lot": {
-    "id": "lot-a",
+    "order_batch_id": "batch-a",
+    "form_registration_id": "form-a",
+    "order_batch_no": "1",
     "shared_form_no": "QS-001",
     "sample_type_id": "sample-type-05",
     "sample_type_seq_no": "05",
     "sample_identity": "S1 - MD - R - VID2 - MONOC & BINOC",
-    "sample_identity_key": "S1 - MD - R - VID2 - MONOC & BINOC",
     "sample_raw": null,
     "sample_project": "M2",
     "sample_model": "VID2",
     "sample_spec": "S1",
     "sample_size": "MD",
     "sample_side": "R",
-    "initial_qty": 100,
-    "initial_qty_locked": true,
+    "order_batch_qty": 100,
     "version": 1,
     "created_by": "admin-a",
     "created_at": "2026-11-05T00:50:00Z"
@@ -444,35 +446,39 @@ surfaces为`{code,label}`数组，固定按concave/convex/both排列，中文名
 
 `GET /form-templates` 返回 `{items,total}`，每项为 `{operation_id,operation_code,operation_label,template_version,schema_version,layout}`，列出启用工序。`GET /form-templates/{operation_id}` 返回单项，工序不存在返回 404。默认模板为 `general-3`，旧版可通过 `template_version=general-1` 或 `general-2` 读取。正常检验与抽检共用布局，各修订按自身版本解释。
 
-## 6. 生产批与工序组
+## 6. 表单、订单批次与工序组
 
 ### 6.1 公共表单号登记
 
-`GET /form-registrations` 向所有登录账户返回同一份已完成登记的分页 ProductLot。可传 `page`、`page_size` 和按表单号包含匹配的 `shared_form_no` 或 `keyword`。两项搜索条件同时传入时取交集。每项 `id` 是后续创建工序组时使用的稳定生产批 ID。完整图纸原文在 `sample_identity`，展示序号在 `sample_type_seq_no`。
+`GET /form-registrations` 返回表单登记分页，支持 `page`、`page_size` 和按表单号包含匹配的 `shared_form_no`、`keyword`。`GET /form-registrations/{id}` 按表单登记 ID 返回详情。登记列表包含尚无订单的表单。
 
-`POST /form-registrations` 由启用且非只读的管理员调用，成功返回 201 和 ProductLot。
+启用且非只读的管理员可通过 `POST /form-registrations` 新建表单，响应 201 FormRegistration。
 
 ```json
-{"shared_form_no":" QS-001 ","sample_type_id":"sample-type-05","initial_qty":100,"sample_raw":"送检原文","sample_project":"M2"}
+{"shared_form_no":"QS-001","sample_type_id":"sample-type-05","form_total_qty":1000,"sample_raw":"送检原文","sample_project":"M2"}
 ```
 
-前三项必填。表单号去首尾空白后全局唯一，保留大小写、内部空格和标点。`initial_qty` 为片数，须是非负安全整数。样品原文和项目可空，目录提供型号、规格、大小、左右及图纸原文。可选 `reason` 记录在审计中。
+表单号、样品类型和总登记数量必填。表单号去首尾空白后全局唯一，保留大小写、内部空格和标点。数量使用范围 0 至 9007199254740991 的整数，单位为片。样品原文、项目和审计原因可空。目录提供图纸原文、型号、规格、大小和左右。
 
-`PATCH /form-registrations/{id}` 使用 `expected_version` 和非空白 `reason`，可更正上述登记字段，省略保持，`sample_raw` 和 `sample_project` 可显式清为 null。登记更正继续使用原 ID，成功返回 200 和推进后的版本。表单号冲突、版本冲突及锁定后改数量返回 409。首次成功保存正常检验有效归组单据会锁定初始数量。仅有抽检时可继续修改数量并记录审计。锁定独立留痕，登记版本随管理员更正推进。更正不生成单据修订。
+`PATCH /form-registrations/{id}` 更正表单，正文附带 `expected_version` 和非空 `reason`，省略的登记字段保持原值。总登记数量须覆盖已分配量。响应含服务器计算的 `allocated_qty`、`remaining_qty` 和 `allocation_status`。待分配量大于零时为 `OPEN`，归零时自动为 `CLOSED`，重新出现配额时恢复为 `OPEN`。表单版本随表单更正、批次新增或配额变化推进。
 
-`POST /product-lots` 沿用登记接口的请求、权限、校验和响应。原 `GET /product-lots` 支持分页，`shared_form_no` 对表单号做包含匹配，`sample_identity` 精确匹配，`keyword` 对表单号、完整图纸和样品原文做包含匹配。`GET /product-lots/{id}` 返回 ProductLot。原查询入口也可用于读取历史业务库中尚未完成新登记的生产批。
+`POST /form-registrations/{id}/order-batches` 在表单下登记批次，正文为 `{order_batch_qty,reason?}`，201 返回 ProductLot。服务端在校验配额的事务中生成表单内唯一的 `order_batch_no`，为从 `"1"` 开始递增的十进制字符串。成功请求同键重试返回原 ID 和编号。
 
-工序组、提交正文或补丁可附带 `shared_form_no`、`sample_type_id`、`sample_identity`、`sample_raw`、`sample_project`、`sample_model`、`sample_spec`、`sample_size`、`sample_side` 供核对。提供的值须与登记一致，显式的 null 也参与校验。创建和更正登记时，`sample_identity`、`sample_model`、`sample_spec`、`sample_size`、`sample_side` 同样只能回传目录值。
+`PATCH /order-batches/{id}` 通过订单批次 ID 更正数量，正文为 `{order_batch_qty,expected_version,reason}`。`reason` 必填。新数量须符合表单配额，且覆盖本批次正常检验各校验范围的有效表头累计量。更正后的工序状态和配额在同一事务提交。管理员可在表单闭合或批次已填报后更正。正常累计超限时可先合法作废相关检验单，再调整登记量。
 
-### 6.2 GET/POST /product-lots//operation-groups
+`GET /order-batches` 是两类检验账号共用的填报候选。可按 `form_registration_id` 精确筛选、按 `shared_form_no` 包含匹配或按 `sample_identity` 精确匹配，`keyword` 搜索表单号、图纸及样品原文。使用 `page` 和 `page_size` 分页。每项分别提供 `shared_form_no`、`order_batch_no`、`order_batch_id`、批次数量及样品资料。前端用两个号码显示候选，用稳定订单 ID 建组。`GET /product-lots` 同样列出订单批次，`GET /product-lots/{id}` 读取订单详情。
 
-`is_read_only=true` 时，生产批、工序组和检验单的写请求统一返回 403（`details.reason=read_only`）。该限制优先于工序分配和管理员填报权限，覆盖批量新建、归组、更正、取消及结束或重新开放填报。所有登录用户均可查询和导出。
+工序组、提交正文或补丁可回传表单号、完整样品类型和样品字段供核对，显式 null 同样参与校验。提交的字段须与订单所属表单的当前资料一致。表单登记写入时，型号、规格、大小、左右和图纸原文只能回传对应目录值。
+
+### 6.2 GET/POST /product-lots/{id}/operation-groups
+
+`is_read_only=true` 时，表单、订单批次、工序组和检验单的写请求统一返回 403（`details.reason=read_only`）。该限制优先于工序分配和管理员填报权限，覆盖批量新建、归组、更正、取消及结束或重新开放填报。所有登录用户均可查询和导出。
 
 具备填报权限的普通账户只能创建和管理所属工序的工序组，也只能在所属工序下新建（含批量）、绑定、更正或取消单据。未归组时，普通账户须已分配启用工序，且只能操作自己创建的记录。工序校验失败返回 403（`details.reason=operation_forbidden`）。具备填报权限的管理员可操作所有工序，仍须满足 `account_type` 对应的 NORMAL 或 SAMPLING 检验类型。
 
 GET 可选 `inspection_kind=NORMAL/SAMPLING/ALL`，默认 ALL。返回 `items/total`，每项含 `group`、`progress` 及适用时的 `completion`。progress 为 `registered_count`、`active_count`、`cancelled_count`、`incomplete_count`。registered 含取消单，incomplete 仅计有效缺项单。
 
-POST 正文为 `{operation_id,inspection_kind?}`，路径中的生产批须已完成登记。`operation_id` 为启用工序 ID，省略类型取当前账户，null 或非法枚举返回 400，相反类型返回 403。201 返回 OperationGroup，通常从 OPEN 和版本 1 开始，零目标 OQC 可在建组事务中关闭。已存在时返回 409 `operation_group_exists` 和现有组 ID。正常检验须先建立该批路线指定的前序组。ARC 建组后两支路均可独立建组。抽检直接选启用工序。
+POST 正文为 `{operation_id,inspection_kind?}`，路径 ID 为已登记订单批次的 `order_batch_id`。`operation_id` 为启用工序 ID，省略类型取当前账户，null 或非法枚举返回 400，相反类型返回 403。201 返回 OperationGroup，通常从 OPEN 和版本 1 开始，零目标 OQC 可在建组事务中关闭。已存在时返回 409 `operation_group_exists` 和现有组 ID。正常检验须先建立该批路线指定的前序组。ARC 建组后两支路均可独立建组。抽检直接选启用工序。
 
 ### 6.3 GET /operation-groups/、POST /operation-groups//close|reopen
 
@@ -497,9 +503,9 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 
 `content.shift` 为班次，可传任意字符串、空字符串或 null。PATCH 使用 `patch.shift` 更新，省略则保留。查询及历史响应在各版本的 `content` 中返回 `shift`，未填写的旧版本返回 null。查询参数不支持 `shift`。
 
-正文为 `{operation_group_id,inspection_kind?,content}`。`operation_group_id` 必须指向已完成登记的生产批下的工序组。`content` 对象必填，可为 `{}`。类型省略时取账户类型，显式相反类型返回 403。表单号和样品资料由后端继承，提交的相关字段按 6.1 校验。
+正文为 `{operation_group_id,inspection_kind?,content}`。`operation_group_id` 必须指向已登记订单批次下的工序组。`content` 对象必填，可为 `{}`。类型省略时取账户类型，显式相反类型返回 403。表单号和样品资料由后端继承，提交的相关字段按 6.1 校验。
 
-服务端按生产批、工序和检验类型组成的组递增分配 `batch_no`，从字符串 `"1"` 开始，编号采用任意精度。唯一性覆盖同组自动号及其取消单。同键重试返回原单据 ID 和编号。单笔、批量任一项和更正只要携带 `batch_no` 就返回 400 `batch_no_read_only`，包括 null 和空字符串。
+服务端按订单批次、工序和检验类型组成的组递增分配 `batch_no`，从字符串 `"1"` 开始，编号采用任意精度。唯一性覆盖同组自动号及其取消单。同键重试返回原单据 ID 和编号。单笔、批量任一项和更正只要携带 `batch_no` 就返回 400 `batch_no_read_only`，包括 null 和空字符串。
 
 ```json
 {
@@ -525,11 +531,11 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 
 ### 7.2.1 工序累计数量校验
 
-正常检验读取生产批的路线。迁移前已有正常组的批继续用原路线，包含已建空组的批。登记批或仅有抽检组的批在首次建正常组时采用当前路线。累计取有效当前版本的已知 `counts.total_qty`。首道目标及各道绝对上限为 `initial_qty`，超出返回 422 `total_qty_exceeds_initial_qty`。
+正常检验在订单批次首次建正常组时绑定路线。累计取该批次有效单据当前版本的已知 `counts.total_qty`。首道目标及各道绝对上限为 `order_batch_qty`，超出返回 422 `total_qty_exceeds_order_batch_qty`。订单改量使用相同数量校验并重算该批正常组。
 
 普通后序在路线前序有有效单据后，可在已提交合格量内先填。未知合格数或超过本单已填总数的合格数暂不计入。超出前序可用合格量返回 422 `total_qty_exceeds_previous_operation_qualified_qty`，附带组 ID、前序组 ID 和名称，以及本次校验使用的 `total_qty` 和 `previous_operation_qualified_qty`。
 
-当前路线在 ARC 镀膜后并行设置 DMC+CNC+LOGO 和量测，两路共用 ARC 的可用合格量及初始量上限。ARC 最终产出已确定、两路有效单表头总数齐全且合计到达目标时，两组同事务关闭，必要时补建零量空组。OQC 只取 DMC+CNC+LOGO 的可用合格量。两支路关闭且合并工序合格数齐全后，OQC 获得最终目标。全部走量测时目标为零，OQC 可跳过建组，已建空组可自动关闭。
+当前路线在 ARC 镀膜后并行设置 DMC+CNC+LOGO 和量测，两路共用 该订单内 ARC 的可用合格量及订单数量上限。ARC 最终产出已确定、两路有效单表头总数齐全且合计到达目标时，两组同事务关闭，必要时补建零量空组。OQC 只取 DMC+CNC+LOGO 的可用合格量。两支路关闭且合并工序合格数齐全后，OQC 获得最终目标。全部走量测时目标为零，OQC 可跳过建组，已建空组可自动关闭。
 
 数量更正、取消和组状态操作会重算受影响的工序。后序超限时整次操作回滚。原自动关闭条件失效时重新开放相关组。抽检按工序标签独立保存和统计，适用独立发号和人员候选规则。
 
@@ -555,7 +561,7 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 
 ### 7.5 POST /submissions/batch
 
-正文为 `{items:[<7.1请求>,...]}`，接受 1–100 项新建。201 返回 `{items:[Detail,...]}`，编号与结果按输入顺序。同一项的协议或业务校验失败时返回该 HTTP 状态与错误码，`details.index` 为零起始位置。单据、编号计数、候选、登记锁、工序状态、审计和成功缓存全部回滚。
+正文为 `{items:[<7.1请求>,...]}`，接受 1–100 项新建。201 返回 `{items:[Detail,...]}`，编号与结果按输入顺序。同一项的协议或业务校验失败时返回该 HTTP 状态与错误码，`details.index` 为零起始位置。单据、编号计数、候选、工序状态、审计和成功缓存全部回滚。
 
 ### 7.6 GET /submissions、GET /submissions/
 
@@ -563,7 +569,8 @@ GET列表分页，返回每单一个Detail；取消单保留最后版。支持�
 
 | 参数                                                                                | 语义                                                       |
 | ----------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| product_lot_id,operation_group_id,operation_id                                      | 精确归属；多个条件必须一致，否则无结果                     |
+| form_registration_id,order_batch_id,order_batch_no                                  | 精确筛选。订单号局部唯一，通常与表单号或表单登记 ID 组合 |
+| product_lot_id,operation_group_id,operation_id                                      | 精确归属，`product_lot_id` 为订单批次 ID 的别名 |
 | shared_form_no,sample_type_id,sample_identity                                        | 当前登记的表单号、类型 ID、图纸原文精确匹配                |
 | inspection_kind                                                                     | NORMAL/SAMPLING/ALL，默认ALL                               |
 | state                                                                               | ACTIVE/CANCELLED，默认两者均列                             |
@@ -586,9 +593,9 @@ data除分页字段外含unknown_day_count，指满足其他非时间条件但�
 
 筛选、排序及分页参数同 `GET /submissions`。省略 `all` 或传 `all=false` 时导出指定页。传 `all=true` 时保留筛选和排序，忽略 `page` 和 `page_size`，导出全部匹配单据。`-all` 是同义参数，不能与 `all` 同时传入。只传参数名（如 `?-all`）等同于 `true`。200 直接返回 XLSX 附件 `submissions.xlsx`。
 
-按工序分工作表，未归组记录单独放在“未归组”。第 1–2 行为汇总表头和总计，第 3 行留空，第 4 行为明细表头，第 5 行起每条匹配单据占一行。表头依次为表单号、样品型号、检验批次、检验时间、检验总数、合格品、不合格品、各不良项目、批次号来源和备注。编号按文本写入，来源为“自动”或“历史”。备注取当前版本的 `content.remark`，缺失时留空，总计行的来源及备注留空。表头和数据行使用深绿和浅绿底色，内容居中。无匹配数据时返回“无匹配数据”工作表。
+按工序和检验类型分工作表。同一工序包含两类记录时，表名附加“正常”或“抽检”。未归组记录单独分表。第 1–2 行为汇总表头和总计，第 3 行留空，第 4 行为明细表头，第 5 行起每条匹配单据占一行。表头依次为表单号、样品型号、订单批次号、检验批次、检验时间、检验总数、合格品、不合格品、各不良项目、批次号来源和备注。编号按文本写入，来源为“自动”或“历史”。备注取当前版本的 `content.remark`，缺失时留空，总计行的来源及备注留空。表头和数据行使用深绿和浅绿底色，内容居中。无匹配数据时返回“无匹配数据”工作表。
 
-样品型号取生产批的完整样品型号，缺失时取单据的样品原文。检验时间按单据录入精度显示，日期为 `YYYY-MM-DD`，时点为 UTC 秒精度，未录入时留空，总计行填 `-`。检验总数、合格品、不合格品取单据表头计数，缺失时留空。37 个不良项目各占一列，包含 `CNC缺陷` 和 `DMC`。每列合计凹面、凸面和双面已录入的数量，未知留空，明确填入的零显示为 0。`DMC+CNC+LOGO` 使用独立工作表。总计和明细使用同一批导出数据。
+样品型号取表单登记的完整图纸原文，缺失时取单据的样品原文。检验时间按单据录入精度显示，日期为 `YYYY-MM-DD`，时点为 UTC 秒精度，未录入时留空，总计行填 `-`。检验总数、合格品、不合格品取单据表头计数，缺失时留空。37 个不良项目各占一列，包含 `CNC缺陷` 和 `DMC`。每列合计凹面、凸面和双面已录入的数量，未知留空，明确填入的零显示为 0。`DMC+CNC+LOGO` 使用独立工作表。总计和明细使用同一批导出数据。
 
 ### 7.8 历史与差异
 
@@ -608,7 +615,7 @@ changes为 `{path,old,new}` 数组，路径对应content字段；lines按seq比�
 
 inspection_kind默认NORMAL，可SAMPLING/ALL。选组与类型显式不一致422 inspection_kind_mismatch。没有类型筛选的读取全部可见，不等于统计默认ALL。
 
-所有统计响应包含as_of、through_event_id、included_revision_ids、unknown_day_count、notes。as_of/事件上界表示本次一致读快照，统计端点不接受历史as_of查询；历史查询使用生产批报告。结果无数据仍给空集合与0值，不返回伪造良率。
+所有统计响应包含as_of、through_event_id、included_revision_ids、unknown_day_count、notes。as_of/事件上界表示本次一致读快照，统计端点不接受历史as_of查询；历史查询使用表单或订单批次报告。结果无数据仍给空集合与0值，不返回伪造良率。
 
 ### 8.2 数值结构及良率
 
@@ -624,7 +631,7 @@ pass_rate为百分数两位小数；不能计算时null，reason按以下优先�
 
 维度目录无参数，返回 `{dimensions:[{code,label,source},...]}`。summary的group_by可省略（只总计），或逗号分隔维度，重复维度/非法维度400并附supported。可使用page/page_size对分组分页，total_groups为全部分组数；统计total不受分组分页影响。
 
-支持 `product_lot_id`、`shared_form_no`、`sample_type_id`、`sample_identity`、`operation_id`、`inspection_kind`、`batch_no`、`batch_no_source`、`machine_no`、`paper_unit_text`、`paper_inspector`、`paper_submitter`、`paper_machine_operator`、`paper_handover_by`、`sample_project`、`sample_model`、`sample_spec`、`sample_size`、`sample_side`、`sample_raw`、`created_by`、`last_saved_by`、`inspection_day`、`inspection_month`。表单号与样品信息按当前登记筛选和分组，计数与其他纸面内容取有效单据当前版。
+支持 `form_registration_id`、`order_batch_id`、`order_batch_no`、`product_lot_id`、`shared_form_no`、`sample_type_id`、`sample_identity`、`operation_id`、`inspection_kind`、`batch_no`、`batch_no_source`、`machine_no`、`paper_unit_text`、`paper_inspector`、`paper_submitter`、`paper_machine_operator`、`paper_handover_by`、`sample_project`、`sample_model`、`sample_spec`、`sample_size`、`sample_side`、`sample_raw`、`created_by`、`last_saved_by`、`inspection_day`、`inspection_month`。表单号与样品信息按当前登记筛选和分组，计数与其他纸面内容取有效单据当前版。
 
 分组单元为 `{key,submission_count,counts,pass_rate,pass_rate_reason}`。key为维度值对象，未知值null，不能用“(未填)”替代真实值或用竖线拼接键。NORMAL/SAMPLING单类型data：
 
@@ -650,7 +657,7 @@ SAMPLING不可能通过本契约新建LOSS；历史异常资料若存在须明�
 
 需要区分两类工作量：metric=inspection（默认）时按by=paper_inspector/created_by/last_saved_by（默认paper_inspector）汇总当前有效已归组单；使用8.1筛选和分组分页，返回 `{metric,by,groups,total_groups,page,page_size,...快照字段}`，groups为8.3分组单元。系统账号维度表示这些单的创建/最近保存归属，不称全部操作次数。ALL强制分类型。
 
-metric=save_actions时by只能saved_by，from/to必须系统秒精度时点且两端必填，范围[saved_at from,to)。可筛product_lot_id、operation_id、inspection_kind（默认NORMAL）和saved_by；不能传内容/业务日筛选。统计成功内容保存事件，含后来取消单与未归组单的保存，后续取消不会抹掉动作；归组条件取该次保存后的状态，未归组不满足生产批/工序筛选。返回分页 `{metric,by,items:[{saved_by,inspection_kind,save_count,distinct_submission_count}],total,page,page_size,as_of,through_event_id}`，不返回检验量。保存动作不因一个事务有多条审计事件而重复计数。
+metric=save_actions时by只能saved_by，from/to必须系统秒精度时点且两端必填，范围[saved_at from,to)。可按表单登记 ID、表单号、订单批次 ID 或批次号、`operation_id`、`inspection_kind`（默认 NORMAL）和 `saved_by` 筛选；不能传内容/业务日筛选。统计成功内容保存事件，含后来取消单与未归组单的保存，后续取消不会抹掉动作；归组条件取该次保存后的状态，未归组不满足生产批/工序筛选。返回分页 `{metric,by,items:[{saved_by,inspection_kind,save_count,distinct_submission_count}],total,page,page_size,as_of,through_event_id}`，不返回检验量。保存动作不因一个事务有多条审计事件而重复计数。
 
 ### 8.7 GET/POST /pass-rate-targets、PATCH /pass-rate-targets/{id}
 
@@ -672,37 +679,38 @@ PATCH 使用 `expected_version`，可更新正文中的任一配置项，省略�
 
 ## 9. 报告
 
-### 9.1 GET /reports/product-lots/
+### 9.1 表单和订单批次时点报告
 
-参数inspection_kind=NORMAL默认/SAMPLING/ALL；as_of可省略为当前系统快照，若给必须带时区秒精度且不晚于现在；through_event_id可选，但给时必须同时给as_of，且上界须为该截止视图的完整已提交事务末事件。不能传from/to/date_basis。
+`GET /reports/form-registrations/{id}` 和 `GET /reports/product-lots/{id}` 分别按表单登记 ID 和订单批次 ID 读取追溯报告。
 
-200 data：
+`inspection_kind` 取 NORMAL（默认）、SAMPLING 或 ALL。省略 `as_of` 时使用当前系统快照，指定时须带时区和秒精度且不晚于现在。可在传入 `as_of` 时提供 `through_event_id`，值须为所选时点已提交事务的末事件。
 
-| 字段                                      | 含义                                                    |
-| ----------------------------------------- | ------------------------------------------------------- |
-| product_lot                               | 截止视图的生产批身份快照                                |
-| groups                                    | 当时已存在的组，按operation_code/inspection_kind/id排序 |
-| as_of,through_event_id,history_started_at | 系统截止时点、原子事件上界、历史起点                    |
-| included_revision_ids                     | 实际参与有效小计的内容版本ID集合                        |
-| notes                                     | 类型、口径和限制说明                                    |
+| 响应字段 | 含义 |
+| --- | --- |
+| form_registration | 时点的表单登记及配额状态 |
+| order_batches | 表单报告中的批次，按订单批次号顺序返回 `{product_lot,groups}`，包含当时尚无工序组的批次 |
+| summary | 表单报告按同工序、同检验类型汇总订单有效结果 |
+| product_lot,groups | 订单报告中的该批次及其在截止视图已存在的工序组 |
+| as_of,through_event_id,history_started_at | 截止时点、完整事务上界和历史起点 |
+| included_revision_ids,notes | 参与小计的版本 ID 和统计口径 |
 
-每个groups元素 `{group,submissions,progress,subtotal}`；submissions为当时各单Detail（含取消），progress为6.2的登记/有效/取消/缺项数，subtotal为8.3分组统计单元，只计当时ACTIVE且已归组版本。ALL逐组分类型，没有产品总计。未归组单不属于某生产批，不能猜测纳入。
+每个 `groups` 元素为 `{group,submissions,progress,completion?,subtotal}`。单据详情包括当时已作废的单据，subtotal 只计当时有效的当前版本。正常组的 `completion` 使用当时的订单数量、绑定路线及有效表头数量计算。ALL 按检验类型展示各组及各工序小计。
 
-历史按系统事件回放，使用截止视图的登记版本、单据内容版本和状态。在同一秒内，可用响应的 `as_of` 和 `through_event_id` 复验原视图。`as_of` 早于 `history_started_at` 时返回 422 `history_unavailable`，该时点生产批不存在时返回 404。
+在同一秒内可用 `as_of` 和 `through_event_id` 复验相同视图。截止时点早于历史起点时返回 422 `history_unavailable`，当时尚未登记的表单或订单批次返回 404。
 
 ### 9.2 GET /reports/operations/
 
-from/to两端必填；date_basis默认inspection_day，也可created_at；可选product_lot_id、inspection_kind=NORMAL默认/SAMPLING/ALL、page/page_size。操作工序ID存在但无记录200空结果，不存在404。格式/逆序422，缺端点400。
+from/to两端必填；date_basis默认inspection_day，也可created_at；可按 `form_registration_id`、`shared_form_no`、`order_batch_id`（或 `product_lot_id`）、`order_batch_no`、检验类型及分页筛选，检验类型默认 NORMAL。操作工序ID存在但无记录200空结果，不存在404。格式/逆序422，缺端点400。
 
-200 data为 `{operation,items,total,page,page_size,summary,active_count,cancelled_count,incomplete_count,unknown_day_count,date_basis,from,to,as_of,through_event_id}`。items为Detail，另附product_lot_id/shared_form_no/sample_identity/listing_revision_id；每单当前版筛选。取消资料可列，incomplete_count仅有效缺项单。
+200 data为 `{operation,items,total,page,page_size,summary,active_count,cancelled_count,incomplete_count,unknown_day_count,date_basis,from,to,as_of,through_event_id}`。items为Detail，另附表单登记 ID、表单号、订单批次 ID 和批次号、图纸原文及列表版本 ID；每单当前版筛选。取消资料可列，incomplete_count仅有效缺项单。
 
-summary为整个筛选范围的有效结果，不限当前页，含按product_lot_id及inspection_kind的groups、单类型total或ALL的totals、included_revision_ids和notes；结构复用8.3。unknown_day_count为满足工序/生产批/类型等非时间条件但业务日未知的单数，按状态分别显示在notes或明细计数说明，不假装区间内记录。
+summary为整个筛选范围的有效结果，不限当前页，含按表单登记 ID、订单批次 ID 及检验类型的 groups、单类型total或ALL的totals、included_revision_ids和notes；结构复用8.3。unknown_day_count为满足工序/生产批/类型等非时间条件但业务日未知的单数，按状态分别显示在notes或明细计数说明，不假装区间内记录。
 
 报告取当前版本在业务/创建日期范围的查询，可因后来业务日期更正而改变。需要过去系统状态用9.1；翻页时若发生并发写入，应重新查询/保留快照标识核对，不承诺不同HTTP请求自动锁同一快照。
 
 ## 10. 审计与公开信息
 
-`GET /audit-logs` 登录可读，支持分页及 `entity`、`entity_id`、`actor_id`、`from`、`to` 筛选，日期按系统时点 `[from,to)` 计算。可查询 `product_lot`、`operation_group`、`submission`、`pass_rate_target`、`user`、`dict_item`、`sample_cache`、`auth`。响应含 `items`、`total`、`page`、`page_size`，每项为 `{event_id,transaction_id,actor_id,actor_name,action,entity,entity_id,before,after,reason,created_at}`，按 `event_id` 倒序。登记的 `create`、`update` 和 `lock_initial_qty` 事件以生产批 ID 查询。登记和目标维护均独立于单据的 `content_saved`，业务历史的事件上界采用可回放事务的末事件。
+`GET /audit-logs` 登录可读，支持分页及 `entity`、`entity_id`、`actor_id`、`from`、`to` 筛选，日期按系统时点 `[from,to)` 计算。可查询 `form_registration`、`order_batch`、`operation_group`、`submission`、`pass_rate_target`、`user`、`dict_item`、`sample_cache`、`auth`。响应含 `items`、`total`、`page`、`page_size`，每项为 `{event_id,transaction_id,actor_id,actor_name,action,entity,entity_id,before,after,reason,created_at}`，按 `event_id` 倒序。表单的 `create`、`update`、`allocation_changed` 以表单登记 ID 查询，订单批次的 `create`、`update` 以订单批次 ID 查询。登记和目标维护均独立于单据的 `content_saved`，业务历史的事件上界采用可回放事务的末事件。
 
 管理员可按 `person_candidate` 查询收录、冻结和恢复。两支路联动动作的两条工序组状态事件共享 `transaction_id`。旧事件的 `before` 和 `after` 保留当时的结构。
 
@@ -715,7 +723,7 @@ summary为整个筛选范围的有效结果，不限当前页，含按product_lo
 ## 12. 调用流程
 
 1. 登录，读取账户固定填报类型；需要时获取字段目录、工序、固定计量单位和模板。
-2. 管理员从完整图纸目录选择类型并登记表单号和初始数量。填报用户从公共登记列表选择生产批，再选建当前检验类型的工序组。
+2. 管理员从完整图纸目录选择类型，先登记表单号和总片数，再按生产进度登记订单批次。填报用户从公共候选读取表单号和订单批次号，以订单批次 ID 选建当前检验类型的工序组。
 3. 按稳定工序 ID 一次读取四项人员候选，填报时可选择候选或手填。新建单据提交可写字段，保存后显示响应中的批次号。更正用单据 ID、`expected_version` 和写入幂等键。
 4. 保存成功立即以当前版统计，按返回的缺项补填资料。
 5. 使用组详情的 `completion` 展示可用量、最终目标与可选的关联支路。共同少收时对任一支路提交组版本和原因，并刷新两组及 OQC 的状态。

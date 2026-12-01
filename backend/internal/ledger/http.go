@@ -19,9 +19,13 @@ type HTTP struct{ DB *sqlx.DB }
 
 func Register(g *gin.RouterGroup, db *sqlx.DB) {
 	h := HTTP{db}
-	g.GET("/form-registrations", func(c *gin.Context) { h.lots(c, true) })
+	g.GET("/form-registrations", h.registrations)
 	g.POST("/form-registrations", h.createRegistration)
+	g.GET("/form-registrations/:id", h.registration)
 	g.PATCH("/form-registrations/:id", h.updateRegistration)
+	g.POST("/form-registrations/:id/order-batches", h.createOrderBatch)
+	g.GET("/order-batches", h.lots)
+	g.PATCH("/order-batches/:id", h.updateOrderBatch)
 	g.GET("/dict/sample-types", h.sampleTypes)
 	g.GET("/inspection-operations/:operation_id/person-candidates", h.personCandidates)
 	g.POST("/inspection-operations/:operation_id/person-candidates", h.createPersonCandidate)
@@ -30,8 +34,7 @@ func Register(g *gin.RouterGroup, db *sqlx.DB) {
 	g.GET("/pass-rate-targets", h.passRateTargets)
 	g.POST("/pass-rate-targets", h.createPassRateTarget)
 	g.PATCH("/pass-rate-targets/:id", h.updatePassRateTarget)
-	g.GET("/product-lots", func(c *gin.Context) { h.lots(c, false) })
-	g.POST("/product-lots", h.createRegistration)
+	g.GET("/product-lots", h.lots)
 	g.GET("/product-lots/:id", h.lot)
 	g.GET("/product-lots/:id/operation-groups", h.groups)
 	g.POST("/product-lots/:id/operation-groups", h.createGroup)
@@ -54,6 +57,7 @@ func Register(g *gin.RouterGroup, db *sqlx.DB) {
 	g.GET("/stats/quantity-changes", h.changes)
 	g.GET("/stats/workload", h.workload)
 	g.GET("/reports/product-lots/:id", h.productReport)
+	g.GET("/reports/form-registrations/:id", h.registrationReport)
 	g.GET("/reports/operations/:id", h.operationReport)
 	g.GET("/audit-logs", h.audit)
 }
@@ -325,51 +329,44 @@ func (h HTTP) lot(c *gin.Context) {
 		return getLot(ctx, q, c.Param("id"))
 	})
 }
-func (h HTTP) lots(c *gin.Context, registeredOnly bool) {
-	params := []string{"page", "page_size", "shared_form_no", "keyword"}
-	if !registeredOnly {
-		params = append(params, "sample_identity")
-	}
-	if !query(c, params...) {
+func (h HTTP) lots(c *gin.Context) {
+	if !query(c, "page", "page_size", "form_registration_id", "shared_form_no", "keyword", "sample_identity") {
 		return
 	}
-	page, size, e := httpx.Pagination(c)
-	if e != nil {
-		httpx.Fail(c, e)
+	page, size, err := httpx.Pagination(c)
+	if err != nil {
+		httpx.Fail(c, err)
 		return
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
 		where := " WHERE 1=1"
 		args := []any{}
-		if registeredOnly {
-			where += " AND p.sample_type_id IS NOT NULL AND p.initial_qty IS NOT NULL"
+		if c.Request.URL.Query().Has("form_registration_id") {
+			where += " AND p.form_registration_id=?"
+			args = append(args, c.Query("form_registration_id"))
 		}
 		if c.Request.URL.Query().Has("sample_identity") {
-			where += " AND p.sample_identity=?"
+			where += " AND t.drawing_no=?"
 			args = append(args, strings.TrimSpace(c.Query("sample_identity")))
 		}
 		if formNo := strings.TrimSpace(c.Query("shared_form_no")); formNo != "" {
-			where += " AND p.shared_form_no LIKE ? ESCAPE '!'"
+			where += " AND f.shared_form_no LIKE ? ESCAPE '!'"
 			args = append(args, contains(formNo))
 		}
 		if c.Request.URL.Query().Has("keyword") {
 			keyword := contains(c.Query("keyword"))
-			if registeredOnly {
-				where += " AND p.shared_form_no LIKE ? ESCAPE '!'"
-				args = append(args, keyword)
-			} else {
-				where += " AND (p.shared_form_no LIKE ? ESCAPE '!' OR p.sample_identity LIKE ? ESCAPE '!' OR p.sample_raw LIKE ? ESCAPE '!')"
-				args = append(args, keyword, keyword, keyword)
-			}
+			where += " AND (f.shared_form_no LIKE ? ESCAPE '!' OR t.drawing_no LIKE ? ESCAPE '!' OR f.sample_raw LIKE ? ESCAPE '!')"
+			args = append(args, keyword, keyword, keyword)
 		}
-		var n int
-		if e := q.GetContext(ctx, &n, q.Rebind(`SELECT COUNT(*) FROM product_lots p`+where), args...); e != nil {
-			return nil, e
+		var total int
+		if err := q.GetContext(ctx, &total, q.Rebind(`SELECT COUNT(*)`+lotTable+where), args...); err != nil {
+			return nil, err
 		}
 		out := []ProductLot{}
 		args = append(args, size, (page-1)*size)
-		e := q.SelectContext(ctx, &out, q.Rebind(`SELECT `+lotColumns+lotTable+where+` ORDER BY p.created_at DESC,p.id DESC LIMIT ? OFFSET ?`), args...)
-		return httpx.NewPage(out, n, page, size), e
+		err := q.SelectContext(ctx, &out, q.Rebind(`SELECT `+lotColumns+lotTable+where+
+			` ORDER BY p.created_at DESC,LENGTH(p.order_batch_no) DESC,p.order_batch_no DESC,p.id DESC LIMIT ? OFFSET ?`), args...)
+		return httpx.NewPage(out, total, page, size), err
 	})
 }
 func (h HTTP) group(c *gin.Context) {

@@ -53,7 +53,7 @@ type quantityBasis struct {
 }
 
 func (route normalRoute) basis(step *normalStep) quantityBasis {
-	b := quantityBasis{previous: route.previous(step), linked: route.linked(step), quantities: step.quantities, available: *route.lot.InitialQty, final: true}
+	b := quantityBasis{previous: route.previous(step), linked: route.linked(step), quantities: step.quantities, available: route.lot.Quantity, final: true}
 	if b.linked != nil {
 		other := b.linked.quantities
 		b.quantities.active += other.active
@@ -101,7 +101,7 @@ type Completion struct {
 
 func (route normalRoute) completion(group Group) *Completion {
 	step := route.find(group.OperationID)
-	if group.Kind != "NORMAL" || route.lot.InitialQty == nil || step == nil {
+	if group.Kind != "NORMAL" || step == nil {
 		return nil
 	}
 	b := route.basis(step)
@@ -119,7 +119,7 @@ func (route normalRoute) completion(group Group) *Completion {
 	return c
 }
 
-func checkNormalQuantity(step *normalStep, basis quantityBasis, initial int64) error {
+func checkNormalQuantity(step *normalStep, basis quantityBasis, lot ProductLot) error {
 	q := basis.quantities
 	label := fmt.Sprintf("工序「%s」累计检验总数", step.Label)
 	if basis.linked != nil {
@@ -128,11 +128,11 @@ func checkNormalQuantity(step *normalStep, basis quantityBasis, initial int64) e
 			step = basis.linked
 		}
 	}
-	if q.total > initial {
-		return httpx.Validation(fmt.Sprintf("%s %d 片不能超过初始生产批数量 %d 片", label, q.total, initial), map[string]any{
-			"reason": "total_qty_exceeds_initial_qty", "path": "counts.total_qty",
+	if q.total > lot.Quantity {
+		return httpx.Validation(fmt.Sprintf("%s %d 片不能超过订单批次数量 %d 片", label, q.total, lot.Quantity), map[string]any{
+			"reason": "total_qty_exceeds_order_batch_qty", "path": "counts.total_qty",
 			"operation_group_id": step.groupID(), "operation_id": step.ID, "operation_label": step.Label,
-			"total_qty": q.total, "initial_qty": initial,
+			"total_qty": q.total, "order_batch_id": lot.ID, "order_batch_qty": lot.Quantity,
 		})
 	}
 	previous := basis.previous
@@ -191,7 +191,7 @@ func (r *Repository) reconcileNormal(route normalRoute, start *normalStep, reset
 
 func (r *Repository) reconcileStep(route normalRoute, step *normalStep, resetManual, touch bool) error {
 	b := route.basis(step)
-	if err := checkNormalQuantity(step, b, *route.lot.InitialQty); err != nil {
+	if err := checkNormalQuantity(step, b, route.lot); err != nil {
 		return err
 	}
 	closeKind := ""
@@ -263,7 +263,7 @@ func (r *Repository) recordGroupChange(before, after Group, action string, reaso
 }
 
 func (r *Repository) submissionChanged(group Group, lot ProductLot, quantitiesChanged, resetManual, membershipChanged bool) error {
-	if group.Kind == "NORMAL" && lot.InitialQty != nil && quantitiesChanged {
+	if group.Kind == "NORMAL" && quantitiesChanged {
 		route, err := loadNormalRoute(r.w.Context, r.w, lot)
 		if err != nil {
 			return err
@@ -303,7 +303,7 @@ func (r *Repository) GroupState(id string, expected int64, closed bool, reason s
 	if (g.State == "CLOSED") == closed {
 		return g, reasonConflict("group_state_conflict")
 	}
-	lot, err := registeredLot(r.w.Context, r.w, g.LotID, "operation_group_id")
+	lot, err := getLot(r.w.Context, r.w, g.LotID)
 	if err != nil {
 		return g, err
 	}

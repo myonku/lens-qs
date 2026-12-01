@@ -122,7 +122,7 @@ func TestPendingPredecessorOutputClosesDownstreamOnLaterEdit(t *testing.T) {
 	}
 }
 
-func TestSamplingDoesNotUseOrLockProductionQuantities(t *testing.T) {
+func TestSamplingDoesNotUseProductionQuantities(t *testing.T) {
 	f := newAPI(t)
 	opA, opB := f.op("A"), f.op("B")
 	lot := f.register("QS-SAMPLING", "sample-type-23", 100)
@@ -132,24 +132,24 @@ func TestSamplingDoesNotUseOrLockProductionQuantities(t *testing.T) {
 		decode(t, f.request("POST", "/api/v2/submissions",
 			fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":150,"qualified_qty":145}}}`, b.ID),
 			f.sampling, key, 201).Data, &d)
-		if d.Lot.InitialQtyLocked || d.Submission.State != "ACTIVE" {
-			t.Fatal("sampling acquired a production lock", d)
+		if d.Lot.Quantity != 100 || d.Submission.State != "ACTIVE" {
+			t.Fatal("sampling altered production quantity", d)
 		}
 	}
 	var gd ledger.GroupDetail
 	decode(t, f.call("GET", "/operation-groups/"+b.ID, "", 200).Data, &gd)
 	requireReason(t, f.request("POST", "/api/v2/operation-groups/"+b.ID+"/close",
 		fmt.Sprintf(`{"expected_version":%d,"reason":"抽检完成"}`, gd.Group.Version), f.sampling, "sample-close", 409), "operation_completion_not_applicable")
-	path := "/form-registrations/" + lot.ID
-	f.call("PATCH", path, `{"expected_version":1,"reason":"核对初始生产量","initial_qty":90}`, 200)
+	path := "/order-batches/" + lot.ID
+	f.call("PATCH", path, `{"expected_version":1,"reason":"核对初始生产量","order_batch_qty":90}`, 200)
 	a := f.group(lot.ID, opA, f.token)
 	f.save(a.ID, `{"counts":{"total_qty":90,"qualified_qty":80}}`)
-	requireReason(t, f.call("PATCH", path, `{"expected_version":2,"reason":"锁定后改量","initial_qty":89}`, 409), "initial_qty_locked")
+	requireReason(t, f.call("PATCH", path, `{"expected_version":2,"reason":"锁定后改量","order_batch_qty":89}`, 422), "total_qty_exceeds_order_batch_qty")
 	var audit struct {
 		Items []struct{ Action, Reason string }
 	}
-	decode(t, f.call("GET", "/audit-logs?entity=product_lot&entity_id="+lot.ID, "", 200).Data, &audit)
-	if len(audit.Items) != 3 || audit.Items[0].Action != "lock_initial_qty" || audit.Items[1].Reason != "核对初始生产量" {
+	decode(t, f.call("GET", "/audit-logs?entity=order_batch&entity_id="+lot.ID, "", 200).Data, &audit)
+	if len(audit.Items) != 2 || audit.Items[0].Action != "update" || audit.Items[0].Reason != "核对初始生产量" {
 		t.Fatal("sampling-independent quantity change was not audited", audit)
 	}
 }

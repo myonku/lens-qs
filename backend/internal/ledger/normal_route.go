@@ -88,26 +88,32 @@ func (r *Repository) bindNormalRoute(lot *ProductLot) error {
 	return err
 }
 
-func loadNormalRoute(ctx context.Context, q store.Reader, lot ProductLot) (normalRoute, error) {
+func loadRouteSteps(ctx context.Context, q store.Reader, lot ProductLot) (normalRoute, error) {
 	route := normalRoute{lot: lot}
-	if lot.RouteVersion == 0 {
-		return route, nil
-	}
 	if err := q.SelectContext(ctx, &route.steps, q.Rebind(`SELECT d.id,d.code,d.label,s.previous_operation_id
 		FROM normal_route_steps s JOIN dict_items d ON d.id=s.operation_id
 		WHERE s.product_lot_id=? ORDER BY s.position`), lot.ID); err != nil {
 		return route, err
 	}
-	if lot.RouteVersion == 2 {
-		for i := range route.steps {
-			step := &route.steps[i]
-			switch step.Code {
-			case combinedCode:
-				route.combined = step
-			case measureCode:
-				route.measure = step
-			}
+	for i := range route.steps {
+		step := &route.steps[i]
+		switch step.Code {
+		case combinedCode:
+			route.combined = step
+		case measureCode:
+			route.measure = step
 		}
+	}
+	return route, nil
+}
+
+func loadNormalRoute(ctx context.Context, q store.Reader, lot ProductLot) (normalRoute, error) {
+	if lot.RouteVersion == 0 {
+		return normalRoute{lot: lot}, nil
+	}
+	route, err := loadRouteSteps(ctx, q, lot)
+	if err != nil {
+		return route, err
 	}
 	rows, err := q.QueryxContext(ctx, q.Rebind(`SELECT g.*,r.id AS quantity_revision_id,r.total_qty,r.qualified_qty
 		FROM operation_groups g

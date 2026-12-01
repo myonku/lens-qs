@@ -20,7 +20,8 @@ import (
 // selected exclusively from this whitelist, never from user supplied SQL.
 var filterColumns = map[string]string{
 	"product_lot_id": "g.product_lot_id", "operation_group_id": "s.operation_group_id", "operation_id": "g.operation_id",
-	"shared_form_no": "p.shared_form_no", "sample_type_id": "p.sample_type_id", "sample_identity": "p.sample_identity",
+	"form_registration_id": "f.id", "order_batch_id": "p.id", "order_batch_no": "p.order_batch_no",
+	"shared_form_no": "f.shared_form_no", "sample_type_id": "f.sample_type_id", "sample_identity": "t.drawing_no",
 	"inspection_kind": "s.inspection_kind", "state": "s.state", "batch_no": "s.batch_no", "batch_no_source": "s.batch_no_source",
 	"machine_no": "r.machine_no", "paper_inspector": "r.paper_inspector", "paper_submitter": "r.paper_submitter",
 	"paper_machine_operator": "r.paper_machine_operator", "paper_handover_by": "r.paper_handover_by",
@@ -29,10 +30,15 @@ var filterColumns = map[string]string{
 	"created_by": "s.created_by", "last_saved_by": "s.last_saved_by",
 }
 
-const joined = ` FROM inspection_submissions s JOIN submission_revisions r ON r.id=s.current_revision_id AND r.submission_id=s.id LEFT JOIN operation_groups g ON g.id=s.operation_group_id LEFT JOIN product_lots p ON p.id=g.product_lot_id`
+const joined = ` FROM inspection_submissions s JOIN submission_revisions r ON r.id=s.current_revision_id AND r.submission_id=s.id LEFT JOIN operation_groups g ON g.id=s.operation_group_id LEFT JOIN product_lots p ON p.id=g.product_lot_id
+	LEFT JOIN form_registrations f ON f.id=p.form_registration_id LEFT JOIN sample_types t ON t.id=f.sample_type_id`
 
 func sampleSQL(column string) string {
-	return "(CASE WHEN p.sample_type_id IS NOT NULL THEN p." + column + " ELSE r." + column + " END)"
+	table := "t"
+	if column == "sample_raw" || column == "sample_project" {
+		table = "f"
+	}
+	return "(CASE WHEN f.id IS NOT NULL THEN " + table + "." + column + " ELSE r." + column + " END)"
 }
 
 func missingTextSQL(value string) string {
@@ -41,8 +47,8 @@ func missingTextSQL(value string) string {
 }
 
 // Registration corrections can change the sample-raw requirement without a save.
-var currentCompletenessSQL = `(CASE WHEN p.sample_type_id IS NULL THEN r.is_complete
-	WHEN (r.is_complete=1 OR r.missing_fields='["sample_raw"]') AND NOT ` + missingTextSQL("p.sample_raw") + ` THEN 1 ELSE 0 END)`
+var currentCompletenessSQL = `(CASE WHEN f.id IS NULL THEN r.is_complete
+	WHEN (r.is_complete=1 OR r.missing_fields='["sample_raw"]') AND NOT ` + missingTextSQL("f.sample_raw") + ` THEN 1 ELSE 0 END)`
 
 type Filter struct {
 	Values      url.Values
@@ -150,7 +156,7 @@ func (f Filter) where(ignoreTime bool) (string, []any) {
 		parts = append(parts, `r.paper_unit_text='片'`)
 	}
 	if f.Values.Has("keyword") {
-		parts = append(parts, "("+sampleSQL("sample_raw")+" LIKE ? ESCAPE '!' OR p.shared_form_no LIKE ? ESCAPE '!' OR p.sample_identity LIKE ? ESCAPE '!')")
+		parts = append(parts, "("+sampleSQL("sample_raw")+" LIKE ? ESCAPE '!' OR f.shared_form_no LIKE ? ESCAPE '!' OR t.drawing_no LIKE ? ESCAPE '!')")
 		k := contains(f.Values.Get("keyword"))
 		args = append(args, k, k, k)
 	}
@@ -229,7 +235,7 @@ func (r revisionRow) revision() (Revision, error) {
 	e := json.Unmarshal([]byte(r.Content), &out.Content)
 	return out, e
 }
-func details(ctx context.Context, q store.Reader, subs []Submission, at time.Time, historicalLot *ProductLot) ([]Detail, error) {
+func details(ctx context.Context, q store.Reader, subs []Submission, at time.Time, historicalLots map[string]*ProductLot) ([]Detail, error) {
 	out := make([]Detail, 0, len(subs))
 	if len(subs) > 500 {
 		for start := 0; start < len(subs); start += 500 {
@@ -237,7 +243,7 @@ func details(ctx context.Context, q store.Reader, subs []Submission, at time.Tim
 			if end > len(subs) {
 				end = len(subs)
 			}
-			ds, e := details(ctx, q, subs[start:end], at, historicalLot)
+			ds, e := details(ctx, q, subs[start:end], at, historicalLots)
 			if e != nil {
 				return nil, e
 			}
@@ -278,8 +284,8 @@ func details(ctx context.Context, q store.Reader, subs []Submission, at time.Tim
 	for _, rev := range decoded {
 		versions[rev.ID] = rev
 	}
-	lots := map[string]*ProductLot{}
-	if historicalLot == nil {
+	lots := historicalLots
+	if lots == nil {
 		lots, e = lotsByGroup(ctx, q, subs)
 		if e != nil {
 			return nil, e
@@ -292,10 +298,7 @@ func details(ctx context.Context, q store.Reader, subs []Submission, at time.Tim
 		}
 		var lot *ProductLot
 		if s.GroupID != nil {
-			lot = historicalLot
-			if lot == nil {
-				lot = lots[*s.GroupID]
-			}
+			lot = lots[*s.GroupID]
 			if lot == nil {
 				return nil, fmt.Errorf("missing product lot for group %s", *s.GroupID)
 			}

@@ -1,6 +1,6 @@
 # v2 样品参考资料
 
-本文列出完整样品类型和辅助解析资料。表单号登记和合格率目标共用 [完整图纸清单](../backend/data/reference_drawings.csv)，使用 `GET /api/v2/dict/sample-types` 获取稳定类型 ID、序号和原文。登记的样品原文可保存现场文字。字段定义见[字段目录](fields.md)。
+本文列出完整样品类型和辅助解析资料。表单号登记和合格率目标共用 [完整图纸清单](../backend/data/reference_drawings.csv)，使用 `GET /api/v2/dict/sample-types` 获取稳定类型 ID、序号和原文。表单登记保存样品类型和现场原文，各订单批次继承这份资料。字段定义见[字段目录](fields.md)。
 
 ## 1. 基础维度
 

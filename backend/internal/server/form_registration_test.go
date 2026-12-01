@@ -69,8 +69,20 @@ func (f *apiFixture) legacySubmission(owner, batch, content string) ledger.Detai
 
 func (f *apiFixture) register(form, sample string, qty int64) ledger.ProductLot {
 	f.t.Helper()
+	return f.addOrder(f.registerForm(form, sample, qty).ID, qty)
+}
+
+func (f *apiFixture) registerForm(form, sample string, qty int64) ledger.FormRegistration {
+	f.t.Helper()
+	var registration ledger.FormRegistration
+	decode(f.t, f.call("POST", "/form-registrations", fmt.Sprintf(`{"shared_form_no":%q,"sample_type_id":%q,"form_total_qty":%d}`, form, sample, qty), 201).Data, &registration)
+	return registration
+}
+
+func (f *apiFixture) addOrder(formID string, qty int64) ledger.ProductLot {
+	f.t.Helper()
 	var lot ledger.ProductLot
-	decode(f.t, f.call("POST", "/form-registrations", fmt.Sprintf(`{"shared_form_no":%q,"sample_type_id":%q,"initial_qty":%d}`, form, sample, qty), 201).Data, &lot)
+	decode(f.t, f.call("POST", "/form-registrations/"+formID+"/order-batches", fmt.Sprintf(`{"order_batch_qty":%d}`, qty), 201).Data, &lot)
 	return lot
 }
 
@@ -112,21 +124,21 @@ func TestFormRegistrationAdmissionAndPermissions(t *testing.T) {
 	if lot.SharedFormNo != "QS-001" || other.SharedFormNo != "QS  002 / C" || lot.SampleIdentity != drawing05 || lot.SampleRaw != nil || lot.SampleProject != nil || lot.SampleSide == nil || *lot.SampleSide != "R" {
 		t.Fatal("registration did not preserve or derive the expected fields", lot, other)
 	}
-	duplicate := f.call("POST", "/form-registrations", `{"shared_form_no":"  QS-001  ","sample_type_id":"sample-type-06","initial_qty":100}`, 409)
-	requireReason(t, duplicate, "product_lot_exists")
-	if duplicate.Details["product_lot_id"] != lot.ID {
+	duplicate := f.call("POST", "/form-registrations", `{"shared_form_no":"  QS-001  ","sample_type_id":"sample-type-06","form_total_qty":100}`, 409)
+	requireReason(t, duplicate, "form_registration_exists")
+	if duplicate.Details["form_registration_id"] != lot.RegistrationID {
 		t.Fatal("duplicate did not identify existing registration", duplicate)
 	}
-	requireReason(t, f.call("PATCH", "/form-registrations/"+lot.ID, `{"expected_version":1,"shared_form_no":"QS  002 / C","reason":"duplicate"}`, 409), "product_lot_exists")
+	requireReason(t, f.call("PATCH", "/form-registrations/"+lot.RegistrationID, `{"expected_version":2,"shared_form_no":"QS  002 / C","reason":"duplicate"}`, 409), "form_registration_exists")
 
 	public := "/api/v2/form-registrations?shared_form_no=QS-001&page=1&page_size=1"
 	want := f.request("GET", public, "", f.token, "", 200).Data
 	var page struct {
-		Items []ledger.ProductLot `json:"items"`
-		Total int                 `json:"total"`
+		Items []ledger.FormRegistration `json:"items"`
+		Total int                       `json:"total"`
 	}
 	decode(t, want, &page)
-	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != lot.ID || page.Items[0].InitialQtyLocked || *page.Items[0].InitialQty != 100 {
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != lot.RegistrationID || page.Items[0].AllocationStatus != "CLOSED" || page.Items[0].TotalQty != 100 || page.Items[0].AllocatedQty != 100 {
 		t.Fatal("public selection or pagination mismatch", page)
 	}
 	for _, token := range []string{f.sampling, staffToken, readOnly} {
@@ -137,15 +149,16 @@ func TestFormRegistrationAdmissionAndPermissions(t *testing.T) {
 	f.request("GET", public, "", "", "", 401)
 
 	for _, account := range []struct{ token, reason string }{{staffToken, "admin_required"}, {readOnly, "read_only"}} {
-		create := `{"shared_form_no":"blocked","sample_type_id":"sample-type-05","initial_qty":100}`
-		for _, path := range []string{"/api/v2/form-registrations", "/api/v2/product-lots"} {
-			requireReason(t, f.request("POST", path, create, account.token, "register-denied", 403), account.reason)
-		}
-		requireReason(t, f.request("PATCH", "/api/v2/form-registrations/"+lot.ID, `{"expected_version":1,"reason":"none","sample_raw":"blocked"}`, account.token, "update-denied", 403), account.reason)
+		create := `{"shared_form_no":"blocked","sample_type_id":"sample-type-05","form_total_qty":100}`
+		requireReason(t, f.request("POST", "/api/v2/form-registrations", create, account.token, "register-denied", 403), account.reason)
+		requireReason(t, f.request("POST", "/api/v2/form-registrations/"+lot.RegistrationID+"/order-batches", `{"order_batch_qty":1}`, account.token, "order-create-denied", 403), account.reason)
+		requireReason(t, f.request("PATCH", "/api/v2/form-registrations/"+lot.RegistrationID, `{"expected_version":2,"reason":"none","sample_raw":"blocked"}`, account.token, "update-denied", 403), account.reason)
+		requireReason(t, f.request("PATCH", "/api/v2/order-batches/"+lot.ID, `{"expected_version":1,"reason":"none","order_batch_qty":1}`, account.token, "order-edit-denied", 403), account.reason)
 	}
-	f.call("POST", "/product-lots", `{"shared_form_no":"without-type","sample_identity":"VID2"}`, 422)
+	f.call("POST", "/product-lots", `{"shared_form_no":"without-type"}`, 404)
+	f.call("POST", "/form-registrations", `{"shared_form_no":"without-type","sample_identity":"VID2"}`, 422)
 	for _, value := range []string{"null", "-1", "0.5", "9007199254740992", `"100"`} {
-		f.call("POST", "/form-registrations", `{"shared_form_no":"invalid-qty","sample_type_id":"sample-type-05","initial_qty":`+value+`}`, 422)
+		f.call("POST", "/form-registrations", `{"shared_form_no":"invalid-qty","sample_type_id":"sample-type-05","form_total_qty":`+value+`}`, 422)
 	}
 	f.call("POST", "/dict/drawings/import", `{"items":[{"drawing_no":"outside-of-reference-csv","model_code":"VID2"}]}`, 200)
 	var imported struct{ Items []dictionary.Drawing }
@@ -154,19 +167,10 @@ func TestFormRegistrationAdmissionAndPermissions(t *testing.T) {
 		t.Fatal("general drawing not imported", imported)
 	}
 	for _, sample := range []string{"VID2", drawing05, imported.Items[0].ID} {
-		requireReason(t, f.call("POST", "/form-registrations", fmt.Sprintf(`{"shared_form_no":"bad-type","sample_type_id":%q,"initial_qty":100}`, sample), 422), "invalid_sample_type")
+		requireReason(t, f.call("POST", "/form-registrations", fmt.Sprintf(`{"shared_form_no":"bad-type","sample_type_id":%q,"form_total_qty":100}`, sample), 422), "invalid_sample_type")
 	}
 
-	legacyLot := "legacy-lot"
-	if _, err := f.db.Exec(f.db.Rebind(`INSERT INTO product_lots(id,shared_form_no,sample_identity,sample_identity_key,version,created_by,created_at) VALUES(?,?,?,?,1,?,?)`), legacyLot, "LEGACY", "VID2", "VID2", f.uid, lot.CreatedAt); err != nil {
-		t.Fatal(err)
-	}
-	requireReason(t, f.call("POST", "/product-lots/"+legacyLot+"/operation-groups", fmt.Sprintf(`{"operation_id":%q}`, opA), 422), "form_registration_required")
-	if _, err := f.db.Exec(f.db.Rebind(`INSERT INTO operation_groups(id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,batch_mode,version,created_by,created_at)
-		VALUES('legacy-group',?,?,'A','工序A','NORMAL','general-1','OPEN','EMPTY',1,?,?)`), legacyLot, opA, f.uid, lot.CreatedAt); err != nil {
-		t.Fatal(err)
-	}
-	requireReason(t, f.call("POST", "/submissions", `{"operation_group_id":"legacy-group","content":{}}`, 422), "form_registration_required")
+	f.call("POST", "/product-lots/"+lot.RegistrationID+"/operation-groups", fmt.Sprintf(`{"operation_id":%q}`, opA), 404)
 	requireReason(t, f.call("POST", "/submissions", `{"content":{}}`, 422), "form_registration_required")
 	requireReason(t, f.call("POST", "/submissions/batch", `{"items":[{"content":{}}]}`, 422), "form_registration_required")
 	groupPath := "/product-lots/" + lot.ID + "/operation-groups"
@@ -211,8 +215,9 @@ func TestFormRegistrationAdmissionAndPermissions(t *testing.T) {
 
 func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T) {
 	f := newAPI(t)
-	var lot ledger.ProductLot
-	decode(t, f.call("POST", "/form-registrations", `{"shared_form_no":"QS-001","sample_type_id":"sample-type-05","initial_qty":100,"sample_raw":"  原文  ","sample_project":"M2"}`, 201).Data, &lot)
+	var registration ledger.FormRegistration
+	decode(t, f.call("POST", "/form-registrations", `{"shared_form_no":"QS-001","sample_type_id":"sample-type-05","form_total_qty":100,"sample_raw":"  原文  ","sample_project":"M2"}`, 201).Data, &registration)
+	lot := f.addOrder(registration.ID, 100)
 	op := f.op("A")
 	normal := f.group(lot.ID, op, f.token)
 	sampling := f.group(lot.ID, op, f.sampling)
@@ -235,20 +240,20 @@ func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T)
 	decode(t, f.call("GET", workload, "", 200).Data, &beforeWork)
 
 	const form = "QS-002 / confirmed"
-	path := "/api/v2/form-registrations/" + lot.ID
-	body := fmt.Sprintf(`{"expected_version":1,"shared_form_no":%q,"sample_type_id":%q,"sample_raw":null,"sample_project":"M1","reason":"核对登记"}`, form, sample06)
+	path := "/api/v2/form-registrations/" + lot.RegistrationID
+	body := fmt.Sprintf(`{"expected_version":2,"shared_form_no":%q,"sample_type_id":%q,"sample_raw":null,"sample_project":"M1","reason":"核对登记"}`, form, sample06)
 	updated := f.request("PATCH", path, body, f.sampling, "correct-registration", 200)
 	replay := f.request("PATCH", path, body, f.sampling, "correct-registration", 200)
-	var current ledger.ProductLot
+	var current ledger.FormRegistration
 	decode(t, updated.Data, &current)
-	if current.ID != lot.ID || current.Version != 2 || !current.InitialQtyLocked || current.SharedFormNo != form || current.SampleIdentity != drawing06 || current.SampleRaw != nil || !replay.Replay || !bytes.Equal(updated.Data, replay.Data) {
-		t.Fatal("correction changed identity, version, lock or replay", updated, replay)
+	if current.ID != lot.RegistrationID || current.Version != 3 || current.AllocationStatus != "CLOSED" || current.SharedFormNo != form || current.SampleIdentity != drawing06 || current.SampleRaw != nil || !replay.Replay || !bytes.Equal(updated.Data, replay.Data) {
+		t.Fatal("correction changed identity, version, allocation or replay", updated, replay)
 	}
 	requireReason(t, f.request("PATCH", path, body, f.sampling, "stale-update", 409), "version_conflict")
 	assertCurrent := func(d ledger.Detail) {
 		t.Helper()
 		c := d.Revision.Content
-		if d.Lot == nil || d.Lot.ID != lot.ID || d.Lot.Version != 2 || c.SharedFormNo == nil || *c.SharedFormNo != form || c.SampleTypeID == nil || *c.SampleTypeID != sample06 || c.SampleIdentity == nil || *c.SampleIdentity != drawing06 || c.SampleSide == nil || *c.SampleSide != "L" || c.SampleRaw != nil || c.SampleProject == nil || *c.SampleProject != "M1" || d.Derived.Complete {
+		if d.Lot == nil || d.Lot.ID != lot.ID || d.Lot.Version != 1 || c.SharedFormNo == nil || *c.SharedFormNo != form || c.SampleTypeID == nil || *c.SampleTypeID != sample06 || c.SampleIdentity == nil || *c.SampleIdentity != drawing06 || c.SampleSide == nil || *c.SampleSide != "L" || c.SampleRaw != nil || c.SampleProject == nil || *c.SampleProject != "M1" || d.Derived.Complete {
 			t.Fatalf("registration correction missing from current detail %+v", d)
 		}
 	}
@@ -334,9 +339,14 @@ func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T)
 		t.Fatal(err)
 	}
 	defer book.Close()
-	for cell, want := range map[string]string{"A5": form, "B5": drawing06, "A6": form, "B6": drawing06, "A7": form, "B7": drawing06} {
-		if got, err := book.GetCellValue(normal.OperationLabel, cell); err != nil || got != want {
-			t.Fatalf("export %s = %q, want %q: %v", cell, got, want, err)
+	for label, rows := range map[string]int{normal.OperationLabel + " 正常": 2, sampling.OperationLabel + " 抽检": 1} {
+		for i := 5; i < 5+rows; i++ {
+			for col, want := range map[string]string{"A": form, "B": drawing06, "C": lot.OrderBatchNo} {
+				cell := fmt.Sprintf("%s%d", col, i)
+				if got, err := book.GetCellValue(label, cell); err != nil || got != want {
+					t.Fatalf("export %s!%s = %q, want %q: %v", label, cell, got, want, err)
+				}
+			}
 		}
 	}
 	var afterWork struct{ Items []json.RawMessage }
@@ -349,11 +359,11 @@ func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T)
 			Action, Reason string
 			Actor          string `json:"actor_id"`
 			Time           string `json:"created_at"`
-			Before, After  ledger.ProductLot
+			Before, After  ledger.FormRegistration
 		}
 	}
-	decode(t, f.call("GET", "/audit-logs?entity=product_lot&entity_id="+lot.ID, "", 200).Data, &audit)
-	if len(audit.Items) != 3 || audit.Items[0].Action != "update" || audit.Items[0].Actor == "" || audit.Items[0].Actor == f.uid || audit.Items[0].Time == "" || audit.Items[0].Reason != "核对登记" || audit.Items[0].Before.Version != 1 || audit.Items[0].Before.SharedFormNo != lot.SharedFormNo || audit.Items[0].After.Version != 2 || audit.Items[0].After.SharedFormNo != form || audit.Items[1].Action != "lock_initial_qty" {
+	decode(t, f.call("GET", "/audit-logs?entity=form_registration&entity_id="+lot.RegistrationID, "", 200).Data, &audit)
+	if len(audit.Items) != 3 || audit.Items[0].Action != "update" || audit.Items[0].Actor == "" || audit.Items[0].Actor == f.uid || audit.Items[0].Time == "" || audit.Items[0].Reason != "核对登记" || audit.Items[0].Before.Version != 2 || audit.Items[0].Before.SharedFormNo != lot.SharedFormNo || audit.Items[0].After.Version != 3 || audit.Items[0].After.SharedFormNo != form || audit.Items[1].Action != "allocation_changed" {
 		t.Fatal("registration audit was not recorded independently", audit)
 	}
 	f.call("PATCH", "/submissions/"+tested.Submission.ID, `{"expected_version":1,"patch":{"counts":{"qualified_qty":92},"remark":"后续更正"}}`, 200)
@@ -367,15 +377,15 @@ func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T)
 	}
 }
 
-func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
+func TestOrderBatchQuantityLimitsAndAtomicRollback(t *testing.T) {
 	f := newAPI(t)
-	lot := f.register("QS-QTY", sample05, 90)
+	lot := f.addOrder(f.registerForm("QS-QTY", sample05, 100).ID, 90)
 	a, b := f.op("A"), f.op("B")
 	normal := f.group(lot.ID, a, f.token)
 	next := f.group(lot.ID, b, f.token)
 	sampling := f.group(lot.ID, a, f.sampling)
-	registrationPath := "/form-registrations/" + lot.ID
-	f.call("PATCH", registrationPath, `{"expected_version":1,"reason":"更新空组的初始批量","initial_qty":100}`, 200)
+	orderPath := "/order-batches/" + lot.ID
+	f.call("PATCH", orderPath, `{"expected_version":1,"reason":"更新空组的订单批量","order_batch_qty":100}`, 200)
 	item := func(group string, total, qualified int) string {
 		return fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":%d,"qualified_qty":%d}}}`, group, total, qualified)
 	}
@@ -396,14 +406,14 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 	const batchPath = "/api/v2/submissions/batch"
 	first := item(normal.ID, 60, 45)
 	result := f.request("POST", batchPath, batch(first, item(normal.ID, 41, 30)), f.token, "batch-qty", 422)
-	requireReason(t, result, "total_qty_exceeds_initial_qty")
-	if result.Details["index"] != float64(1) || result.Details["operation_id"] != a || result.Details["operation_group_id"] != normal.ID || result.Details["total_qty"] != float64(101) || result.Details["initial_qty"] != float64(100) || !strings.Contains(result.Message, normal.OperationLabel) {
+	requireReason(t, result, "total_qty_exceeds_order_batch_qty")
+	if result.Details["index"] != float64(1) || result.Details["operation_id"] != a || result.Details["operation_group_id"] != normal.ID || result.Details["total_qty"] != float64(101) || result.Details["order_batch_qty"] != float64(100) || !strings.Contains(result.Message, normal.OperationLabel) {
 		t.Fatal("batch limit did not report the pending cumulative quantity and operation", result)
 	}
 	var unchanged ledger.ProductLot
 	decode(t, f.call("GET", "/product-lots/"+lot.ID, "", 200).Data, &unchanged)
-	if after := counts(); unchanged.InitialQtyLocked || unchanged.Version != 2 || !slices.Equal(before, after) {
-		t.Fatal("failed batch left lock, data, occupancy, events or retry evidence", unchanged, before, after)
+	if after := counts(); unchanged.Quantity != 100 || unchanged.Version != 2 || !slices.Equal(before, after) {
+		t.Fatal("failed batch left quantity changes, data, occupancy, events or retry evidence", unchanged, before, after)
 	}
 	var group ledger.GroupDetail
 	decode(t, f.call("GET", "/operation-groups/"+normal.ID, "", 200).Data, &group)
@@ -419,22 +429,22 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 	}
 	var saved struct{ Items []ledger.Detail }
 	decode(t, ok.Data, &saved)
-	if len(saved.Items) != 2 || !saved.Items[0].Lot.InitialQtyLocked || *saved.Items[0].Submission.BatchNo != "2" || *saved.Items[1].Submission.BatchNo != "3" {
-		t.Fatal("batch result did not follow input order or lock", saved)
+	if len(saved.Items) != 2 || saved.Items[0].Lot.Quantity != 100 || *saved.Items[0].Submission.BatchNo != "2" || *saved.Items[1].Submission.BatchNo != "3" {
+		t.Fatal("batch result did not follow input order or quantity", saved)
 	}
-	requireReason(t, f.call("POST", "/submissions", item(normal.ID, 1, 0), 422), "total_qty_exceeds_initial_qty")
+	requireReason(t, f.call("POST", "/submissions", item(normal.ID, 1, 0), 422), "total_qty_exceeds_order_batch_qty")
 	f.request("POST", "/api/v2/submissions", item(sampling.ID, 30, 28), f.sampling, "sample-30", 201)
 	f.request("POST", "/api/v2/submissions", item(sampling.ID, 71, 60), f.sampling, "sample-71", 201)
 	legacy := f.legacySubmission(f.uid, "legacy", `{"counts":{"total_qty":1}}`)
 	legacyPath := "/submissions/" + legacy.Submission.ID
-	requireReason(t, f.call("PATCH", legacyPath, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, normal.ID), 422), "total_qty_exceeds_initial_qty")
+	requireReason(t, f.call("PATCH", legacyPath, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, normal.ID), 422), "total_qty_exceeds_order_batch_qty")
 	var unchangedLegacy ledger.Detail
 	decode(t, f.call("GET", legacyPath, "", 200).Data, &unchangedLegacy)
 	if unchangedLegacy.Submission.GroupID != nil || unchangedLegacy.Revision.ID != legacy.Revision.ID {
 		t.Fatal("failed bind left a version or group", unchangedLegacy)
 	}
 	pendingPath := "/submissions/" + pending.Submission.ID
-	requireReason(t, f.call("PATCH", pendingPath, `{"expected_version":1,"patch":{"counts":{"total_qty":1}}}`, 422), "total_qty_exceeds_initial_qty")
+	requireReason(t, f.call("PATCH", pendingPath, `{"expected_version":1,"patch":{"counts":{"total_qty":1}}}`, 422), "total_qty_exceeds_order_batch_qty")
 	f.call("PATCH", pendingPath, `{"expected_version":1,"patch":{"counts":{"total_qty":0,"qualified_qty":0}}}`, 200)
 	decode(t, f.call("GET", "/operation-groups/"+normal.ID, "", 200).Data, &group)
 	if group.Group.CloseKind != "AUTO" {
@@ -452,21 +462,21 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 	zero := f.register("QS-ZERO", sample05, 0)
 	zeroGroup := f.group(zero.ID, a, f.token)
 	unknown := f.save(zeroGroup.ID, `{}`)
-	if !unknown.Lot.InitialQtyLocked || unknown.Revision.Content.Counts.Total != nil {
-		t.Fatal("first unknown quantity did not lock", unknown)
+	if unknown.Lot.Quantity != 0 || unknown.Revision.Content.Counts.Total != nil {
+		t.Fatal("first unknown quantity was not preserved", unknown)
 	}
 	zeroPath := "/submissions/" + unknown.Submission.ID
-	requireReason(t, f.call("PATCH", zeroPath, `{"expected_version":1,"patch":{"counts":{"total_qty":1}}}`, 422), "total_qty_exceeds_initial_qty")
+	requireReason(t, f.call("PATCH", zeroPath, `{"expected_version":1,"patch":{"counts":{"total_qty":1}}}`, 422), "total_qty_exceeds_order_batch_qty")
 	f.call("POST", zeroPath+"/cancel", `{"expected_version":1,"reason":"全部取消"}`, 200)
-	requireReason(t, f.call("PATCH", "/form-registrations/"+zero.ID, `{"expected_version":1,"reason":"锁定后变更","initial_qty":1}`, 409), "initial_qty_locked")
-	f.call("PATCH", "/form-registrations/"+zero.ID, `{"expected_version":1,"reason":"改登记文字","shared_form_no":"QS-ZERO-NEW","sample_type_id":"sample-type-06"}`, 200)
+	f.call("PATCH", "/form-registrations/"+zero.RegistrationID, `{"expected_version":2,"reason":"更正零量登记","form_total_qty":1,"shared_form_no":"QS-ZERO-NEW","sample_type_id":"sample-type-06"}`, 200)
+	f.call("PATCH", "/order-batches/"+zero.ID, `{"expected_version":1,"reason":"更正作废后订单数量","order_batch_qty":1}`, 200)
 
 	maximum := f.register("QS-MAX", sample05, ledger.MaxQuantity)
 	maxGroup := f.group(maximum.ID, a, f.token)
 	f.save(maxGroup.ID, `{}`)
 	f.save(maxGroup.ID, fmt.Sprintf(`{"counts":{"total_qty":%d}}`, ledger.MaxQuantity))
 	limit := f.call("POST", "/submissions", item(maxGroup.ID, 1, 0), 422)
-	requireReason(t, limit, "total_qty_exceeds_initial_qty")
+	requireReason(t, limit, "total_qty_exceeds_order_batch_qty")
 	if limit.Details["total_qty"] != float64(ledger.MaxQuantity+1) {
 		t.Fatal("sum crossing the safe integer limit lacks cumulative detail", limit)
 	}
@@ -491,8 +501,8 @@ func TestFormRegistrationConcurrentWriters(t *testing.T) {
 	}
 	const registrations = "/api/v2/form-registrations"
 	duplicate := race(
-		write{"POST", registrations, `{"shared_form_no":"QS-RACE","sample_type_id":"sample-type-05","initial_qty":100}`, f.token, "race-1"},
-		write{"POST", registrations, `{"shared_form_no":" QS-RACE ","sample_type_id":"sample-type-06","initial_qty":100}`, f.sampling, "race-2"},
+		write{"POST", registrations, `{"shared_form_no":"QS-RACE","sample_type_id":"sample-type-05","form_total_qty":100}`, f.token, "race-1"},
+		write{"POST", registrations, `{"shared_form_no":" QS-RACE ","sample_type_id":"sample-type-06","form_total_qty":100}`, f.sampling, "race-2"},
 	)
 	slices.Sort(duplicate)
 	if !slices.Equal(duplicate, []int{201, 409}) {
@@ -510,19 +520,18 @@ func TestFormRegistrationConcurrentWriters(t *testing.T) {
 	if !slices.Equal(qty, []int{201, 422}) {
 		t.Fatal("concurrent cumulative limit outcome", qty)
 	}
-	first := f.register("QS-LOCK-RACE", sample06, 100)
+	first := f.register("QS-RESIZE-RACE", sample06, 100)
 	fresh := f.group(first.ID, op, f.token)
-	lock := race(
-		write{"POST", submissions, fmt.Sprintf(`{"operation_group_id":%q,"content":{}}`, fresh.ID), f.token, "first-save"},
-		write{"PATCH", registrations + "/" + first.ID, `{"expected_version":1,"reason":"改量","initial_qty":101}`, f.token, "adjust-before-lock"},
+	resized := race(
+		write{"POST", submissions, fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":100}}}`, fresh.ID), f.token, "first-save"},
+		write{"PATCH", "/api/v2/order-batches/" + first.ID, `{"expected_version":1,"reason":"改量","order_batch_qty":99}`, f.token, "resize"},
 	)
 	var current ledger.ProductLot
 	decode(t, f.call("GET", "/product-lots/"+first.ID, "", 200).Data, &current)
-	want := int64(100)
-	if lock[1] == 200 {
-		want = 101
+	if resized[0] == 201 && resized[1] == 422 && current.Quantity == 100 {
+		return
 	}
-	if lock[0] != 201 || lock[1] != 200 && lock[1] != 409 || !current.InitialQtyLocked || *current.InitialQty != want {
-		t.Fatal("concurrent quantity adjustment did not serialize with lock", lock, current)
+	if resized[0] != 422 || resized[1] != 200 || current.Quantity != 99 {
+		t.Fatal("concurrent quantity adjustment and inspection did not serialize", resized, current)
 	}
 }

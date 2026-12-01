@@ -65,7 +65,7 @@ func Inspect(ctx context.Context, db *sqlx.DB, driver string) (Inventory, error)
 	if e != nil {
 		return out, e
 	}
-	for _, name := range []string{"users", "dict_items", "units", "sample_drawings", "sample_types", "sample_parse_cache", "product_lots", "operation_groups", "inspection_submissions", "pass_rate_targets", "sessions", "v2_idempotency_requests"} {
+	for _, name := range []string{"users", "dict_items", "units", "sample_drawings", "sample_types", "sample_parse_cache", "form_registrations", "product_lots", "operation_groups", "inspection_submissions", "pass_rate_targets", "sessions", "v2_idempotency_requests"} {
 		for _, t := range out.Tables {
 			if t == name {
 				var n int
@@ -286,7 +286,7 @@ func ResetInspection(ctx context.Context, db *sqlx.DB) error {
 	}
 	defer w.Close()
 	// Deferred cyclic references are checked at commit, not disabled.
-	for _, q := range []string{`DELETE FROM submission_slots`, `DELETE FROM quantity_changes`, `DELETE FROM revision_lines`, `DELETE FROM submission_revisions`, `DELETE FROM inspection_submissions`, `DELETE FROM operation_groups`, `DELETE FROM product_lots`, `DELETE FROM business_events WHERE transaction_id IN (SELECT id FROM event_transactions WHERE domain=1)`, `DELETE FROM event_transactions WHERE domain=1`, `DELETE FROM sessions`, `DELETE FROM v2_idempotency_requests`, `DELETE FROM sample_parse_cache WHERE verified_by IS NULL`} {
+	for _, q := range []string{`DELETE FROM submission_slots`, `DELETE FROM quantity_changes`, `DELETE FROM revision_lines`, `DELETE FROM submission_revisions`, `DELETE FROM inspection_submissions`, `DELETE FROM operation_groups`, `DELETE FROM product_lots`, `DELETE FROM form_registrations`, `DELETE FROM business_events WHERE transaction_id IN (SELECT id FROM event_transactions WHERE domain=1)`, `DELETE FROM event_transactions WHERE domain=1`, `DELETE FROM sessions`, `DELETE FROM v2_idempotency_requests`, `DELETE FROM sample_parse_cache WHERE verified_by IS NULL`} {
 		if _, e = w.ExecContext(w.Context, q); e != nil {
 			return e
 		}

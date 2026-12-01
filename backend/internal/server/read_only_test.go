@@ -59,7 +59,7 @@ func TestReadOnlySubmissionPermissions(t *testing.T) {
 		groupPath := "/api/v2/operation-groups/" + group.ID
 		submissionPath := "/api/v2/submissions/" + created.Submission.ID
 		for i, item := range []struct{ method, path, body string }{
-			{"POST", "/api/v2/product-lots", `{"shared_form_no":"new","sample_identity":"model"}`},
+			{"POST", "/api/v2/form-registrations", `{"shared_form_no":"new","sample_identity":"model"}`},
 			{"POST", "/api/v2/product-lots/" + lot.ID + "/operation-groups", fmt.Sprintf(`{"operation_id":%q}`, op)},
 			{"POST", groupPath + "/close", action},
 			{"POST", groupPath + "/reopen", action},

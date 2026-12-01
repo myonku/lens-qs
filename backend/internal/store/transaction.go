@@ -138,9 +138,9 @@ func StorageError(err error) error {
 
 // Boundary rejects intermediate and shared-maintenance event IDs. It can be
 // called inside a repeatable read transaction by the round-two snapshot selector.
-func Boundary(ctx context.Context, q sqlx.QueryerContext, eventID int64, at string) error {
+func Boundary(ctx context.Context, q Reader, eventID int64, at string) error {
 	var n int
-	e := sqlx.GetContext(ctx, q, &n, sqlx.Rebind(sqlx.BindType(driverOf(q)), `SELECT COUNT(*) FROM event_transactions WHERE domain=1 AND last_event_id=? AND created_at<=?`), eventID, at)
+	e := q.GetContext(ctx, &n, q.Rebind(`SELECT COUNT(*) FROM event_transactions WHERE domain=1 AND last_event_id=? AND created_at<=?`), eventID, at)
 	if e != nil {
 		return e
 	}

@@ -21,7 +21,7 @@ import (
 	"github.com/myonku/lens-qs-api/migrations"
 )
 
-const LatestSchemaVersion = 14
+const LatestSchemaVersion = 15
 
 // Initialize handles empty databases. The CLI uses Rebuild or Upgrade for
 // older databases, with an inventory fingerprint and verified backup.
@@ -170,6 +170,20 @@ func migrate(ctx context.Context, db *sqlx.DB, driver string, limit int, explici
 		if v > limit || applied[v] {
 			continue
 		}
+		if v == 15 {
+			// Serialize the empty-data check with normal API writes before replacing product_lots.
+			if _, err = tx.ExecContext(ctx, `UPDATE write_gate SET last_event_time=last_event_time WHERE id=1`); err != nil {
+				return nil, err
+			}
+			var hasInspectionData bool
+			if err = tx.GetContext(ctx, &hasInspectionData, `SELECT EXISTS(SELECT 1 FROM product_lots)
+				OR EXISTS(SELECT 1 FROM inspection_submissions) OR EXISTS(SELECT 1 FROM event_transactions WHERE domain=1)`); err != nil {
+				return nil, err
+			}
+			if hasInspectionData {
+				return nil, fmt.Errorf("0015 order batches require a database without inspection data; initialize a separate database")
+			}
+		}
 		raw, _ := migrations.FS.ReadFile(path.Join(driver, names[v]))
 		for _, stmt := range splitStatements(string(raw)) {
 			if _, err = tx.ExecContext(ctx, stmt); err != nil {
@@ -225,7 +239,7 @@ func migrate(ctx context.Context, db *sqlx.DB, driver string, limit int, explici
 			return nil, err
 		}
 	}
-	if limit >= 13 && !applied[13] {
+	if limit >= 13 && limit < 15 && !applied[13] {
 		write, err := upgradeSamplingCompletion(ctx, tx)
 		if err != nil {
 			return nil, err
@@ -289,7 +303,8 @@ func CheckReady(ctx context.Context, db *sqlx.DB, driver string) error {
 	}
 	for _, query := range []string{
 		`SELECT paper_unit_text FROM submission_revisions LIMIT 0`, `SELECT is_rx FROM sample_drawings LIMIT 0`,
-		`SELECT sample_type_id,initial_qty,initial_qty_locked,normal_route_version FROM product_lots LIMIT 0`,
+		`SELECT shared_form_no,sample_type_id,form_total_qty,order_batch_counter,version FROM form_registrations LIMIT 0`,
+		`SELECT form_registration_id,order_batch_no,order_batch_qty,normal_route_version,version FROM product_lots LIMIT 0`,
 		`SELECT id,operation_id,field,text,frozen,combination_key FROM person_candidates LIMIT 0`,
 		`SELECT product_lot_id,operation_id,position,previous_operation_id FROM normal_route_steps LIMIT 0`,
 		`SELECT batch_no_source FROM inspection_submissions LIMIT 0`,

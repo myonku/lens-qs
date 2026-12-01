@@ -326,10 +326,10 @@ func targetCountBuckets(ctx context.Context, q store.Reader, kind string) (map[t
 		Total     *int64 `db:"total_qty"`
 		Qualified *int64 `db:"qualified_qty"`
 	}
-	query := `SELECT g.operation_id,p.sample_type_id,r.total_qty,r.qualified_qty` + joined + `
+	query := `SELECT g.operation_id,f.sample_type_id,r.total_qty,r.qualified_qty` + joined + `
 		WHERE s.state='ACTIVE' AND s.inspection_kind=? AND g.inspection_kind=s.inspection_kind
 		AND EXISTS (SELECT 1 FROM pass_rate_targets t JOIN pass_rate_target_members m ON m.target_id=t.id
-			WHERE t.inspection_kind=g.inspection_kind AND t.operation_id=g.operation_id AND m.sample_type_id=p.sample_type_id)`
+			WHERE t.inspection_kind=g.inspection_kind AND t.operation_id=g.operation_id AND m.sample_type_id=f.sample_type_id)`
 	if err := q.SelectContext(ctx, &rows, q.Rebind(query), kind); err != nil {
 		return nil, err
 	}
