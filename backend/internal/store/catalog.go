@@ -32,7 +32,7 @@ func ReadCatalog(ctx context.Context, db *sqlx.DB, version string) (formfields.F
 	}
 	return c, e
 }
-func Templates(ctx context.Context, db *sqlx.DB, operationID string) ([]Template, error) {
+func Templates(ctx context.Context, db *sqlx.DB, operationID, version string) ([]Template, error) {
 	// Catalog/template evidence is read in one statement, including the operation label.
 	var rows []struct {
 		ID      string `db:"id"`
@@ -43,7 +43,7 @@ func Templates(ctx context.Context, db *sqlx.DB, operationID string) ([]Template
 		Layout  string `db:"layout"`
 	}
 	q := `SELECT d.id,d.code,d.label,t.version,t.schema_version,t.layout FROM dict_items d CROSS JOIN form_templates t WHERE d.category='inspection_operation' AND t.version=?`
-	args := []any{formfields.CurrentTemplateVersion}
+	args := []any{version}
 	if operationID == "" {
 		q += ` AND d.active=1`
 	} else {
@@ -60,9 +60,6 @@ func Templates(ctx context.Context, db *sqlx.DB, operationID string) ([]Template
 		var layout []string
 		if e = json.Unmarshal([]byte(r.Layout), &layout); e != nil {
 			return nil, e
-		}
-		if !slices.Contains(layout, "shift") {
-			layout = append(layout, "shift")
 		}
 		out = append(out, Template{r.ID, r.Code, r.Label, r.Version, r.Schema, layout})
 	}

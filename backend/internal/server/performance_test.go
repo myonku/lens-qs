@@ -29,7 +29,7 @@ func TestG2AnnualScalePerformance(t *testing.T) {
 	lot := f.lot()
 	op := f.op("PERF")
 	g := f.group(lot.ID, op, f.token)
-	source := f.save(g.ID, "source", record)
+	source := f.save(g.ID, record)
 	ctx := context.Background()
 	tx, e := f.db.BeginTxx(ctx, nil)
 	if e != nil {
@@ -207,7 +207,7 @@ func TestG2AnnualScalePerformance(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < 6; j++ {
 				key := fmt.Sprintf("perf-save-%d-%d", worker, j)
-				body := fmt.Sprintf(`{"operation_group_id":%q,"batch_no":%q,"content":%s}`, g.ID, key, record)
+				body := fmt.Sprintf(`{"operation_group_id":%q,"content":%s}`, g.ID, record)
 				d, status := duration("POST", "/submissions", body, key)
 				if status != 201 {
 					failures <- status

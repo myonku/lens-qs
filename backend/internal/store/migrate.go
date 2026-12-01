@@ -21,7 +21,7 @@ import (
 	"github.com/myonku/lens-qs-api/migrations"
 )
 
-const LatestSchemaVersion = 13
+const LatestSchemaVersion = 14
 
 // Initialize handles empty databases. The CLI uses Rebuild or Upgrade for
 // older databases, with an inventory fingerprint and verified backup.
@@ -205,7 +205,8 @@ func migrate(ctx context.Context, db *sqlx.DB, driver string, limit int, explici
 		template  string
 	}{
 		{7, formfields.LegacySchemaVersion, formfields.LegacyTemplateVersion},
-		{13, formfields.CurrentSchemaVersion, formfields.CurrentTemplateVersion},
+		{13, formfields.PreviousSchemaVersion, formfields.PreviousTemplateVersion},
+		{14, formfields.CurrentSchemaVersion, formfields.CurrentTemplateVersion},
 	} {
 		if limit < catalog.migration || applied[catalog.migration] {
 			continue
@@ -288,7 +289,11 @@ func CheckReady(ctx context.Context, db *sqlx.DB, driver string) error {
 	}
 	for _, query := range []string{
 		`SELECT paper_unit_text FROM submission_revisions LIMIT 0`, `SELECT is_rx FROM sample_drawings LIMIT 0`,
-		`SELECT sample_type_id,initial_qty,initial_qty_locked FROM product_lots LIMIT 0`,
+		`SELECT sample_type_id,initial_qty,initial_qty_locked,normal_route_version FROM product_lots LIMIT 0`,
+		`SELECT id,operation_id,field,text,frozen,combination_key FROM person_candidates LIMIT 0`,
+		`SELECT product_lot_id,operation_id,position,previous_operation_id FROM normal_route_steps LIMIT 0`,
+		`SELECT batch_no_source FROM inspection_submissions LIMIT 0`,
+		`SELECT batch_no_counter FROM operation_groups LIMIT 0`,
 		`SELECT id,seq_no,drawing_no,sample_model,sample_spec,sample_size,sample_side FROM sample_types LIMIT 0`,
 		`SELECT inspection_kind,operation_id,member_key,target_hundredths,version FROM pass_rate_targets LIMIT 0`,
 		`SELECT target_id,sample_type_id FROM pass_rate_target_members LIMIT 0`,
@@ -317,7 +322,7 @@ func CheckReady(ctx context.Context, db *sqlx.DB, driver string) error {
 		return fmt.Errorf("incompatible revision line shape")
 	}
 	lineRows.Close()
-	for _, version := range []string{formfields.LegacySchemaVersion, formfields.CurrentSchemaVersion} {
+	for _, version := range []string{formfields.LegacySchemaVersion, formfields.PreviousSchemaVersion, formfields.CurrentSchemaVersion} {
 		catalog, e := ReadCatalog(ctx, db, version)
 		if e != nil {
 			return e

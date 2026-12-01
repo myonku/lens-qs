@@ -5,13 +5,15 @@
 ## 入口与发布来源
 
 - 页面及同源 API：`http://192.168.19.9:9012`。
-- 前端来源：`C:\Users\laotopdongwei\Downloads\data summary`，已重新执行 `npm run build`，包含 TypeScript 检查。
+- 前端部署源为 `C:\Users\laotopdongwei\Downloads\data summary`。本次发布通过 `npm run build` 构建并执行 TypeScript 检查。
 - 后端来源：提交 `16e9234903f921303544b65d5c8b1679ab1df3b5`，重新构建 Linux amd64 静态程序。
 - 前端源码摘要：`f86c561b86890e5ce9c9958be31276932e3087c396852a2919d67bdb4f857c33`。逐文件源码和发布产物 SHA-256 保存在服务器 `manifest.json`。
 
+**本机前端源码只作为部署源，不能认为是开发基线。** 上述本机目录用于发布构建。后端开发以本仓库的代码、数据库迁移和 API 契约为准。
+
 ## 数据与配置
 
-正式数据库为 PostgreSQL 16，库名 `lensqs`，结构版本 `0011`，持久化目录为 `data/postgres`。本次重新初始化空业务库，包含配置管理员、13 道工序、基础字典和 18 条参考部件号，生产批、工序组及检验记录为零。
+2026-11-19 发布记录中的正式数据库为 PostgreSQL 16，库名 `lensqs`，结构版本 `0011`，持久化目录为 `data/postgres`。当时重新初始化空业务库，包含配置管理员、13 道工序、基础字典和 18 条参考部件号。
 
 管理员登录名为 `admin`，密码使用项目 `BOOTSTRAP_ADMIN_*` 配置。服务器 `.env` 保存 Compose 参数，`app.env` 保存应用配置，两者权限为 `0600`，不得提交 Git。API 发布目录只读挂载，不挂载本机 SQLite 数据。
 
@@ -36,6 +38,12 @@ docker compose run --rm --no-deps --entrypoint /app/migrate api -status
 ```
 
 普通启动只检查结构，不迁移或清库。发布文件位于 `release`，包括 API、维护工具、CSV 和前端 `dist`。后续更新前须停写并生成当前一致备份，核对新程序与数据库结构是否兼容；已有业务数据时，不能用本次初始备份直接覆盖当前库，也不要删除 `data/postgres`。
+
+## 0014 切换准备
+
+1. 使用维护工具的 `-status` 盘点正式库实际结构、数据摘要和目标指纹。停写后以匹配 PostgreSQL 版本的工具做一致备份，在独立库恢复并核对摘要，生成验证回执。
+2. 使用当前维护程序对经核对的目标执行 `-upgrade -target-fingerprint <fingerprint> -verified-backup <receipt>`。迁移从升级前的工序目录固化存量正常路线。将量测目录随新 API 发布，迁移完成后再启动并加载目录。
+3. 核对健康检查、工序目录、字段结构 `4` 和模板 `general-3`。协调前端调用方消费只读批次号、人员候选及组详情中的 `completion`。切换步骤和阶段验收分别记录。[后端维护](../backend/README.md) · [填报更新验收](inspection-entry-and-measurement-plan.md)
 
 ## 验证结果
 

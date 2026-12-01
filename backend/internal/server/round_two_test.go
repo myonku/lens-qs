@@ -29,11 +29,12 @@ import (
 func TestSubmissionExportAndShift(t *testing.T) {
 	f := newAPI(t)
 	lot := f.lot()
-	a := f.group(lot.ID, f.op("A"), f.token)
-	b := f.group(lot.ID, f.op("DMC+CNC+LOGO"), f.token)
-	saved := f.save(a.ID, "1", `{"shift":"  夜班 / 特别  ","remark":"旧单据备注","paper_inspected_date":"2026-11-05","counts":{"total_qty":10,"qualified_qty":7,"defect_qty":3},"lines":[{"seq":1,"remark":"明细备注","defects":{"prick":{"concave":2,"convex":1},"scratch":{"convex":0}}},{"seq":2,"defects":{"prick":{"both":1}}}]}`)
-	f.save(a.ID, "2", `{"paper_inspected_at":"2026-11-06T09:30:00+08:00","counts":{"total_qty":15,"qualified_qty":8,"defect_qty":7},"lines":[{"seq":1,"defects":{"prick":{"convex":5},"scratch":{"both":2}}}]}`)
-	combined := f.save(b.ID, "1", `{"counts":{"total_qty":9},"lines":[{"seq":1,"defects":{"cnc_defect":{"concave":2,"convex":0,"both":3},"dmc":{"both":0}}}]}`)
+	opA, opB := f.op("A"), f.op("DMC+CNC+LOGO")
+	a := f.group(lot.ID, opA, f.token)
+	b := f.group(lot.ID, opB, f.token)
+	saved := f.save(a.ID, `{"shift":"  夜班 / 特别  ","remark":"旧单据备注","paper_inspected_date":"2026-11-05","counts":{"total_qty":10,"qualified_qty":7,"defect_qty":3},"lines":[{"seq":1,"remark":"明细备注","defects":{"prick":{"concave":2,"convex":1},"scratch":{"convex":0}}},{"seq":2,"defects":{"prick":{"both":1}}}]}`)
+	f.save(a.ID, `{"paper_inspected_at":"2026-11-06T09:30:00+08:00","counts":{"total_qty":15,"qualified_qty":8,"defect_qty":7},"lines":[{"seq":1,"defects":{"prick":{"convex":5},"scratch":{"both":2}}}]}`)
+	combined := f.save(b.ID, `{"counts":{"total_qty":9},"lines":[{"seq":1,"defects":{"cnc_defect":{"concave":2,"convex":0,"both":3},"dmc":{"both":0}}}]}`)
 	if combined.Revision.Schema != formfields.CurrentSchemaVersion || *combined.Revision.Content.Lines[0].Defects["cnc_defect"].Both != 3 {
 		t.Fatal("new defect surfaces were not saved", combined.Revision)
 	}
@@ -78,7 +79,7 @@ func TestSubmissionExportAndShift(t *testing.T) {
 	for _, defect := range formfields.DefectGroups {
 		wantHeaders = append(wantHeaders, defect.Label)
 	}
-	wantHeaders = append(wantHeaders, "备注")
+	wantHeaders = append(wantHeaders, "批次号来源", "备注")
 	remarkCol, err := excelize.ColumnNumberToName(len(wantHeaders))
 	if err != nil {
 		t.Fatal(err)
@@ -300,7 +301,7 @@ func TestUserOperationPermissions(t *testing.T) {
 	f.call("POST", "/submissions", create(sampling.ID), 403)
 	var own ledger.Detail
 	decode(t, staff("POST", "/submissions", create(groupA.ID), 201).Data, &own)
-	other := f.save(groupB.ID, "", "{}")
+	other := f.save(groupB.ID, "{}")
 	staff("PATCH", "/submissions/"+other.Submission.ID, `{"expected_version":1,"patch":{"remark":"forbidden"}}`, 403)
 	staff("POST", "/submissions/"+other.Submission.ID+"/cancel", `{"expected_version":1,"reason":"forbidden"}`, 403)
 	staff("POST", "/submissions/batch", fmt.Sprintf(`{"items":[%s,%s]}`, create(groupB.ID), create(groupA.ID)), 403)
@@ -335,9 +336,9 @@ func (f *apiFixture) group(lot, op, token string) ledger.Group {
 	decode(f.t, f.request("POST", "/api/v2/product-lots/"+lot+"/operation-groups", fmt.Sprintf(`{"operation_id":%q}`, op), token, fmt.Sprint(f.n), 201).Data, &g)
 	return g
 }
-func (f *apiFixture) save(group, batch, content string) ledger.Detail {
+func (f *apiFixture) save(group, content string) ledger.Detail {
 	var d ledger.Detail
-	decode(f.t, f.call("POST", "/submissions", fmt.Sprintf(`{"operation_group_id":%q,"batch_no":%q,"content":%s}`, group, batch, content), 201).Data, &d)
+	decode(f.t, f.call("POST", "/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":%s}`, group, content), 201).Data, &d)
 	return d
 }
 
@@ -353,14 +354,14 @@ func TestG2WriteLifecycleAndContracts(t *testing.T) {
 	if ga.LotID != gs.LotID {
 		t.Fatal("types duplicated lot")
 	}
-	f.save(ga.ID, "early", `{"counts":{"total_qty":100,"qualified_qty":100}}`)
-	d := f.save(gb.ID, "same", record)
+	f.save(ga.ID, `{"counts":{"total_qty":100,"qualified_qty":100}}`)
+	d := f.save(gb.ID, record)
 	if d.Revision.Content.SampleRaw == nil || *d.Revision.Content.SampleRaw != "  原文  " || *d.Derived.PassRate != 96 {
 		t.Fatal(d)
 	}
 	f.call("POST", "/product-lots", `{"shared_form_no":"QS-001","sample_type_id":"sample-type-06","initial_qty":100}`, 409)
 	f.call("POST", "/product-lots/"+lot.ID+"/operation-groups", fmt.Sprintf(`{"operation_id":%q}`, a), 409)
-	body := fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"a","content":%s}`, ga.ID, record)
+	body := fmt.Sprintf(`{"operation_group_id":%q,"content":%s}`, ga.ID, record)
 	original := f.request("POST", "/api/v2/submissions", body, f.token, "retry-original", 201)
 	var originalDetail ledger.Detail
 	decode(t, original.Data, &originalDetail)
@@ -389,13 +390,13 @@ func TestG2WriteLifecycleAndContracts(t *testing.T) {
 	f.call("PATCH", "/submissions/"+d.Submission.ID, `{"expected_version":2,"patch":{}}`, 400)
 	f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":%s}`, gs.ID, record), f.sampling, "sampling-loss", 422)
 	var sampled ledger.Detail
-	decode(t, f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"a","content":{}}`, gs.ID), f.sampling, "sampling-a", 201).Data, &sampled)
+	decode(t, f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{}}`, gs.ID), f.sampling, "sampling-a", 201).Data, &sampled)
 	unassigned := f.legacySubmission(f.uid, "u", `{"sample_raw":"independent"}`)
 	f.call("PATCH", "/submissions/"+unassigned.Submission.ID, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, ga.ID), 200)
 	var current ledger.GroupDetail
 	decode(t, f.call("GET", "/operation-groups/"+ga.ID, "", 200).Data, &current)
 	requireReason(t, f.call("POST", "/operation-groups/"+ga.ID+"/close", fmt.Sprintf(`{"expected_version":%d,"reason":"结束"}`, current.Group.Version), 409), "manual_short_close_requires_predecessor")
-	f.call("PATCH", "/submissions/"+originalDetail.Submission.ID, `{"expected_version":1,"batch_no":"corrected","patch":{"remark":"corrected"}}`, 200)
+	f.call("PATCH", "/submissions/"+originalDetail.Submission.ID, `{"expected_version":1,"patch":{"remark":"corrected"}}`, 200)
 	f.call("POST", "/submissions/"+originalDetail.Submission.ID+"/cancel", `{"expected_version":2,"reason":"录错"}`, 200)
 	var cancelled ledger.Detail
 	decode(t, f.call("GET", "/submissions/"+originalDetail.Submission.ID, "", 200).Data, &cancelled)
@@ -403,16 +404,16 @@ func TestG2WriteLifecycleAndContracts(t *testing.T) {
 		t.Fatal(cancelled)
 	}
 	f.call("POST", "/submissions/"+originalDetail.Submission.ID+"/cancel", `{"expected_version":3,"reason":"重复"}`, 409)
-	f.save(ga.ID, "a", `{}`)
+	f.save(ga.ID, `{}`)
 	var n int
 	f.db.Get(&n, `SELECT COUNT(*) FROM inspection_submissions`)
 	before := n
-	f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"batch_no":"rollback","content":{}},{"operation_group_id":%q,"batch_no":"rollback","content":{"counts":{"total_qty":1000001}}}]}`, ga.ID, ga.ID), 422)
+	f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"content":{}},{"operation_group_id":%q,"content":{"counts":{"total_qty":1000001}}}]}`, ga.ID, ga.ID), 422)
 	f.db.Get(&n, `SELECT COUNT(*) FROM inspection_submissions`)
 	if n != before {
 		t.Fatal("batch partially committed")
 	}
-	f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"batch_no":"batch1","content":{}},{"operation_group_id":%q,"batch_no":"batch1","content":{}}]}`, ga.ID, ga.ID), 201)
+	f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"content":{}},{"operation_group_id":%q,"content":{}}]}`, ga.ID, ga.ID), 201)
 	for _, p := range []string{"/submissions/x/draft", "/submissions/x/publish", "/units"} {
 		f.call("POST", p, `{}`, 404)
 	}
@@ -422,9 +423,9 @@ func TestG2QueriesStatisticsAndHistory(t *testing.T) {
 	lot := f.lot()
 	op := f.op("A")
 	g := f.group(lot.ID, op, f.token)
-	d := f.save(g.ID, "a", record)
-	unknown := f.save(g.ID, "b", `{"counts":{"total_qty":0,"qualified_qty":0}}`)
-	for _, suffix := range []string{"paper_inspector=" + url.QueryEscape("纸面甲"), "paper_submitter=" + url.QueryEscape("送检甲"), "paper_machine_operator=" + url.QueryEscape("操机甲"), "paper_handover_by=" + url.QueryEscape("交接甲"), "sample_project=M2&batch_no=a", "machine_no=M01", "keyword=" + url.QueryEscape("原文") + "&batch_no=a", "created_by=" + f.uid + "&batch_no=a", "last_saved_by=" + f.uid + "&batch_no=a", "from=2026-11-05&to=2026-11-05", "scope=SPLIT&batch_no=a"} {
+	d := f.save(g.ID, record)
+	unknown := f.save(g.ID, `{"counts":{"total_qty":0,"qualified_qty":0}}`)
+	for _, suffix := range []string{"paper_inspector=" + url.QueryEscape("纸面甲"), "paper_submitter=" + url.QueryEscape("送检甲"), "paper_machine_operator=" + url.QueryEscape("操机甲"), "paper_handover_by=" + url.QueryEscape("交接甲"), "sample_project=M2&batch_no=1", "machine_no=M01", "keyword=" + url.QueryEscape("原文") + "&batch_no=1", "created_by=" + f.uid + "&batch_no=1", "last_saved_by=" + f.uid + "&batch_no=1", "from=2026-11-05&to=2026-11-05", "batch_no_source=AUTO&batch_no=1"} {
 		var l struct {
 			Items []ledger.Detail `json:"items"`
 			Total int             `json:"total"`
@@ -434,7 +435,7 @@ func TestG2QueriesStatisticsAndHistory(t *testing.T) {
 			t.Fatal(suffix, l)
 		}
 	}
-	for _, suffix := range []string{"unassigned=true", "incomplete=false&batch_no=b", "sample_project_missing=true&batch_no=b"} {
+	for _, suffix := range []string{"unassigned=true", "incomplete=false&batch_no=2", "sample_project_missing=true&batch_no=2"} {
 		var l struct {
 			Total int `json:"total"`
 		}
@@ -619,28 +620,38 @@ func TestG2ConcurrentHTTPAndHealth(t *testing.T) {
 	op := f.op("A")
 	g := f.group(lot.ID, op, f.token)
 	var wg sync.WaitGroup
-	statuses := make(chan int, 2)
+	numbers := make(chan string, 2)
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			req := httptest.NewRequest("POST", "/api/v2/submissions", strings.NewReader(fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"same","content":{}}`, g.ID)))
+			req := httptest.NewRequest("POST", "/api/v2/submissions", strings.NewReader(fmt.Sprintf(`{"operation_group_id":%q,"content":{}}`, g.ID)))
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", "Bearer "+f.token)
 			req.Header.Set("X-Idempotency-Key", fmt.Sprintf("concurrent-%d", i))
 			w := httptest.NewRecorder()
 			f.r.ServeHTTP(w, req)
-			statuses <- w.Code
+			if w.Code != 201 {
+				t.Errorf("concurrent create returned %d: %s", w.Code, w.Body)
+				return
+			}
+			var envelope struct{ Data ledger.Detail }
+			if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil || envelope.Data.Submission.BatchNo == nil {
+				t.Errorf("missing concurrent batch number: %s (%v)", w.Body, err)
+				return
+			}
+			numbers <- *envelope.Data.Submission.BatchNo
 		}(i)
 	}
 	wg.Wait()
-	close(statuses)
-	sum := 0
-	for s := range statuses {
-		sum += s
+	close(numbers)
+	var issued []string
+	for number := range numbers {
+		issued = append(issued, number)
 	}
-	if sum != 201+201 {
-		t.Fatal("concurrent free-form batch labels", sum)
+	slices.Sort(issued)
+	if !slices.Equal(issued, []string{"1", "2"}) {
+		t.Fatal("concurrent sequence", issued)
 	}
 	req := httptest.NewRequest("GET", "/healthz", nil)
 	w := httptest.NewRecorder()

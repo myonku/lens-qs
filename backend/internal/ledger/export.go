@@ -19,6 +19,7 @@ type exportRecord struct {
 	FormNo         string  `db:"form_no"`
 	SampleIdentity string  `db:"sample_identity"`
 	BatchNo        *string `db:"batch_no"`
+	BatchNoSource  string  `db:"batch_no_source"`
 	ContentJSON    string  `db:"content_json"`
 }
 
@@ -65,7 +66,7 @@ func (h HTTP) exportSubmissions(c *gin.Context) {
 		}
 		return q.SelectContext(ctx, &records, q.Rebind(`SELECT COALESCE(g.operation_id,'') operation_id,
 			COALESCE(g.operation_label,'未归组') operation_label, COALESCE(p.shared_form_no,'') form_no,
-			COALESCE(p.sample_identity,'') sample_identity, s.batch_no, r.content_json`+joined+where+order), args...)
+			COALESCE(p.sample_identity,'') sample_identity, s.batch_no, s.batch_no_source, r.content_json`+joined+where+order), args...)
 	})
 	if err != nil {
 		httpx.Fail(c, store.StorageError(err))
@@ -103,7 +104,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 	for _, defect := range formfields.DefectGroups {
 		headers = append(headers, defect.Label)
 	}
-	headers = append(headers, "备注")
+	headers = append(headers, "批次号来源", "备注")
 	lastCol, err := excelize.ColumnNumberToName(len(headers))
 	if err != nil {
 		return err
@@ -172,7 +173,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 				return err
 			}
 		}
-		writeDataRow := func(row int, identity []any, contents []Content, remark string) error {
+		writeDataRow := func(row int, identity []any, contents []Content, source, remark string) error {
 			counts, err := AggregateCounts(contents)
 			if err != nil {
 				return err
@@ -183,7 +184,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 			}
 			values := append(identity, cellQuantity(counts.Total.Value), cellQuantity(counts.Qualified.Value), cellQuantity(counts.Defect.Value))
 			values = append(values, defects...)
-			values = append(values, remark)
+			values = append(values, source, remark)
 			return book.SetSheetRow(sheet, fmt.Sprintf("A%d", row), &values)
 		}
 		contents := make([]Content, len(group))
@@ -194,7 +195,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 			}
 			contents[j] = rev.Content
 		}
-		if err := writeDataRow(2, []any{"总计", "-", "-", "-"}, contents, ""); err != nil {
+		if err := writeDataRow(2, []any{"总计", "-", "-", "-"}, contents, "", ""); err != nil {
 			return err
 		}
 		for j, record := range group {
@@ -208,7 +209,11 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 				inspected = content.InspectedDate
 			}
 			identity := []any{record.FormNo, model, cellText(record.BatchNo), cellText(inspected)}
-			if err := writeDataRow(5+j, identity, contents[j:j+1], cellText(content.Remark)); err != nil {
+			source := "历史"
+			if record.BatchNoSource == "AUTO" {
+				source = "自动"
+			}
+			if err := writeDataRow(5+j, identity, contents[j:j+1], source, cellText(content.Remark)); err != nil {
 				return err
 			}
 		}

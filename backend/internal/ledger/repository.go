@@ -6,6 +6,8 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"math/big"
 	"strings"
 	"time"
 
@@ -26,7 +28,8 @@ type Group struct {
 	Template       string `db:"template_version" json:"template_version"`
 	State          string `db:"reporting_state" json:"reporting_state"`
 	CloseKind      string `db:"close_kind" json:"close_kind,omitempty"`
-	Mode           string `db:"batch_mode" json:"batch_mode"`
+	Mode           string `db:"batch_mode" json:"-"`
+	BatchCounter   string `db:"batch_no_counter" json:"-"`
 	Version        int64  `db:"version" json:"version"`
 	CreatedBy      string `db:"created_by" json:"created_by"`
 	CreatedAt      string `db:"created_at" json:"created_at"`
@@ -35,7 +38,8 @@ type Submission struct {
 	ID                string  `db:"id" json:"id"`
 	GroupID           *string `db:"operation_group_id" json:"operation_group_id"`
 	BatchNo           *string `db:"batch_no" json:"batch_no"`
-	Scope             string  `db:"scope" json:"scope"`
+	BatchNoSource     string  `db:"batch_no_source" json:"batch_no_source"`
+	Scope             string  `db:"scope" json:"-"`
 	Kind              string  `db:"inspection_kind" json:"inspection_kind"`
 	State             string  `db:"state" json:"state"`
 	Version           int64   `db:"version" json:"version"`
@@ -48,6 +52,18 @@ type Submission struct {
 	CancelledAt       *string `db:"cancelled_at" json:"cancelled_at"`
 	CancelReason      *string `db:"cancel_reason" json:"cancel_reason"`
 }
+
+// Earlier events and idempotency responses precede the source marker.
+func (s *Submission) UnmarshalJSON(raw []byte) error {
+	type submission Submission
+	decoded := submission{BatchNoSource: "LEGACY"}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return err
+	}
+	*s = Submission(decoded)
+	return nil
+}
+
 type Revision struct {
 	changeIDs    []string
 	ID           string  `json:"id"`
@@ -70,11 +86,13 @@ type Detail struct {
 	Lot        *ProductLot `json:"product_lot,omitempty"`
 }
 type Mutation struct {
-	Lot      *ProductLot     `json:"product_lot,omitempty"`
-	Group    *Group          `json:"group,omitempty"`
-	Details  []Detail        `json:"details,omitempty"`
-	Progress *Progress       `json:"progress,omitempty"`
-	Target   *PassRateTarget `json:"pass_rate_target,omitempty"`
+	Lot        *ProductLot      `json:"product_lot,omitempty"`
+	Group      *Group           `json:"group,omitempty"`
+	Details    []Detail         `json:"details,omitempty"`
+	Progress   *Progress        `json:"progress,omitempty"`
+	Target     *PassRateTarget  `json:"pass_rate_target,omitempty"`
+	Candidate  *PersonCandidate `json:"person_candidate,omitempty"`
+	Completion *Completion      `json:"completion,omitempty"`
 }
 
 type writeScope uint8
@@ -83,6 +101,7 @@ const (
 	inspectionWrite writeScope = iota
 	registrationWrite
 	targetWrite
+	candidateWrite
 )
 
 type Request struct {
@@ -118,7 +137,7 @@ func Write(ctx context.Context, db *sqlx.DB, req Request, clock func() time.Time
 	if strings.TrimSpace(req.Key) == "" {
 		return Mutation{}, false, httpx.BadRequest("X-Idempotency-Key required")
 	}
-	w, e := store.BeginWrite(ctx, db, req.ActorID, req.Scope != targetWrite, clock)
+	w, e := store.BeginWrite(ctx, db, req.ActorID, req.Scope == inspectionWrite || req.Scope == registrationWrite, clock)
 	if e != nil {
 		return Mutation{}, false, e
 	}
@@ -194,34 +213,63 @@ func (r *Repository) CreateGroup(lotID, operationID string, echo registrationEch
 	if lookupErr != sql.ErrNoRows {
 		return Group{}, lookupErr
 	}
-	g := Group{ID: id.New(), LotID: lotID, OperationID: operationID, Kind: w.Actor.Kind, Template: formfields.CurrentTemplateVersion, State: "OPEN", Mode: "EMPTY", Version: 1, CreatedBy: w.Actor.ID, CreatedAt: w.Time}
 	var op struct {
-		Code   string `db:"code"`
-		Label  string `db:"label"`
-		Active bool   `db:"active"`
+		routeOperation
+		Active bool `db:"active"`
 	}
-	if e := w.GetContext(w.Context, &op, w.Rebind(`SELECT code,label,active FROM dict_items WHERE id=? AND category='inspection_operation'`), operationID); e != nil {
-		return g, invalid("invalid_operation", "operation_id")
+	if e := w.GetContext(w.Context, &op, w.Rebind(`SELECT id,code,label,active FROM dict_items WHERE id=? AND category='inspection_operation'`), operationID); e != nil {
+		if e == sql.ErrNoRows {
+			return Group{}, invalid("invalid_operation", "operation_id")
+		}
+		return Group{}, e
 	}
 	if !op.Active {
-		return g, invalid("inactive_operation", "operation_id")
+		return Group{}, invalid("inactive_operation", "operation_id")
 	}
-	g.OperationCode = op.Code
-	g.OperationLabel = op.Label
-	if g.Kind == "NORMAL" {
-		route, at, err := r.normalRoute(g)
-		if err != nil {
-			return g, err
-		}
-		if at > 0 && route[at-1].GroupID == nil {
-			return g, previousOperationRequired(route[at-1])
-		}
+	if w.Actor.Kind == "SAMPLING" {
+		return r.insertGroup(lotID, "SAMPLING", op.routeOperation)
 	}
-	_, e = w.NamedExecContext(w.Context, `INSERT INTO operation_groups(id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,batch_mode,version,created_by,created_at) VALUES(:id,:product_lot_id,:operation_id,:operation_code,:operation_label,:inspection_kind,:template_version,:reporting_state,:batch_mode,:version,:created_by,:created_at)`, g)
+	if err := r.bindNormalRoute(&lot); err != nil {
+		return Group{}, err
+	}
+	route, err := loadNormalRoute(w.Context, w, lot)
+	if err != nil {
+		return Group{}, err
+	}
+	step := route.find(operationID)
+	if step == nil {
+		return Group{}, invalid("operation_outside_normal_route", "operation_id")
+	}
+	if previous := route.previous(step); previous != nil && previous.groupID() == nil {
+		return Group{}, previousOperationRequired(previous)
+	}
+	if err = r.ensureNormalGroup(lot.ID, step); err != nil {
+		return Group{}, err
+	}
+	if err = r.reconcileNormal(route, step, false, false); err != nil {
+		return Group{}, err
+	}
+	return step.group, nil
+}
+
+func (r *Repository) insertGroup(lotID, kind string, op routeOperation) (Group, error) {
+	w := r.w
+	g := Group{ID: id.New(), LotID: lotID, OperationID: op.ID, OperationCode: op.Code, OperationLabel: op.Label,
+		Kind: kind, Template: formfields.CurrentTemplateVersion, State: "OPEN", Mode: "EMPTY", Version: 1, CreatedBy: w.Actor.ID, CreatedAt: w.Time}
+	_, e := w.NamedExecContext(w.Context, `INSERT INTO operation_groups(id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,batch_mode,version,created_by,created_at) VALUES(:id,:product_lot_id,:operation_id,:operation_code,:operation_label,:inspection_kind,:template_version,:reporting_state,:batch_mode,:version,:created_by,:created_at)`, g)
 	if e == nil {
 		e = w.Event("create", "operation_group", g.ID, nil, g, nil)
 	}
 	return g, e
+}
+
+func (r *Repository) ensureNormalGroup(lotID string, step *normalStep) error {
+	if step.groupID() != nil {
+		return nil
+	}
+	var err error
+	step.group, err = r.insertGroup(lotID, "NORMAL", step.routeOperation)
+	return err
 }
 func (r *Repository) group(id string) (Group, error) {
 	var g Group
@@ -268,22 +316,17 @@ type SaveInput struct {
 	ExpectedVersion int64
 	GroupID         *string
 	GroupSet        bool
-	BatchNo         *string
-	BatchSet        bool
 	Patch           json.RawMessage
 	Reason          *string
 	Registration    registrationEcho
 }
 
-func normalizeBatch(s *string) *string {
-	if s == nil {
-		return nil
+func nextBatchNo(group Group) (string, error) {
+	counter, ok := new(big.Int).SetString(group.BatchCounter, 10)
+	if !ok || counter.Sign() < 0 || counter.String() != group.BatchCounter {
+		return "", fmt.Errorf("invalid batch counter for group %s", group.ID)
 	}
-	v := strings.TrimSpace(*s)
-	if v == "" {
-		return nil
-	}
-	return &v
+	return counter.Add(counter, big.NewInt(1)).String(), nil
 }
 func (r *Repository) Save(in SaveInput) (Detail, error) {
 	w := r.w
@@ -364,11 +407,14 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 			return Detail{}, httpx.Conflict("工序组已结束填报", map[string]string{"reason": "operation_group_closed", "operation_group_id": group.ID})
 		}
 	}
-	if in.BatchSet || create {
-		s.BatchNo = normalizeBatch(in.BatchNo)
-	}
-	s.Scope = "WHOLE"
-	if s.BatchNo != nil {
+	if create {
+		number, err := nextBatchNo(group)
+		if err != nil {
+			return Detail{}, err
+		}
+		s.BatchNo, s.BatchNoSource = &number, "AUTO"
+		group.BatchCounter = number
+		// Retain the storage constraint inherited from the legacy schema.
 		s.Scope = "SPLIT"
 	}
 	lot, e := registeredLot(w.Context, w, group.LotID, "operation_group_id")
@@ -385,7 +431,7 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	if e := httpx.DecodeStrict(in.Patch, &patchObject); e != nil {
 		return Detail{}, e
 	}
-	if !bindGroup && !in.BatchSet && len(patchObject) == 0 {
+	if !bindGroup && len(patchObject) == 0 {
 		return Detail{}, httpx.BadRequest("empty patch")
 	}
 	content, e := Merge(base, in.Patch, s.Kind)
@@ -403,6 +449,9 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	if e = lot.checkEcho(echo, prefix); e != nil {
 		return Detail{}, e
 	}
+	if e = r.rememberPeople(group.OperationID, base, content, prefix); e != nil {
+		return Detail{}, e
+	}
 	lot.applyTo(&content)
 	d, issues, e := Derive(content, true, snapshotNow(w.Time))
 	if e != nil {
@@ -413,10 +462,10 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	s.LastSavedBy = w.Actor.ID
 	s.LastSavedAt = w.Time
 	if create {
-		_, e = w.NamedExecContext(w.Context, `INSERT INTO inspection_submissions(id,operation_group_id,batch_no,scope,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at) VALUES(:id,:operation_group_id,:batch_no,:scope,:inspection_kind,:state,:version,:current_revision_id,:created_by,:created_at,:last_saved_by,:last_saved_at)`, s)
+		_, e = w.NamedExecContext(w.Context, `INSERT INTO inspection_submissions(id,operation_group_id,batch_no,batch_no_source,scope,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at) VALUES(:id,:operation_group_id,:batch_no,:batch_no_source,:scope,:inspection_kind,:state,:version,:current_revision_id,:created_by,:created_at,:last_saved_by,:last_saved_at)`, s)
 	} else {
 		var res sql.Result
-		res, e = w.ExecContext(w.Context, w.Rebind(`UPDATE inspection_submissions SET operation_group_id=?,batch_no=?,scope=?,version=?,current_revision_id=?,last_saved_by=?,last_saved_at=? WHERE id=? AND version=?`), s.GroupID, s.BatchNo, s.Scope, s.Version, s.CurrentRevisionID, s.LastSavedBy, s.LastSavedAt, s.ID, in.ExpectedVersion)
+		res, e = w.ExecContext(w.Context, w.Rebind(`UPDATE inspection_submissions SET operation_group_id=?,version=?,current_revision_id=?,last_saved_by=?,last_saved_at=? WHERE id=? AND version=?`), s.GroupID, s.Version, s.CurrentRevisionID, s.LastSavedBy, s.LastSavedAt, s.ID, in.ExpectedVersion)
 		if e == nil {
 			n, _ := res.RowsAffected()
 			if n != 1 {
@@ -437,7 +486,7 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	rev = output[0]
 	totalChanged := !sameValue(content.Counts.Total, base.Counts.Total)
 	quantitiesChanged := bindGroup || totalChanged || !sameValue(content.Counts.Qualified, base.Counts.Qualified)
-	if e = r.submissionChanged(group, lot.InitialQty, quantitiesChanged, totalChanged, bindGroup || in.BatchSet); e != nil {
+	if e = r.submissionChanged(group, lot, quantitiesChanged, totalChanged, bindGroup); e != nil {
 		return Detail{}, e
 	}
 	if s.Kind == "NORMAL" {
@@ -528,7 +577,7 @@ func (r *Repository) Cancel(id string, expected int64, reason string) (Submissio
 		if err != nil {
 			return s, err
 		}
-		if err := r.submissionChanged(group, lot.InitialQty, true, true, true); err != nil {
+		if err := r.submissionChanged(group, lot, true, true, true); err != nil {
 			return s, err
 		}
 	}

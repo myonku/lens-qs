@@ -1,0 +1,128 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/myonku/lens-qs-api/internal/pkg/database"
+)
+
+func TestUpgradeFromThirteenPreservesInspectionData(t *testing.T) {
+	source, driver := FixtureDB(t, false)
+	ctx := context.Background()
+	if _, err := migrate(ctx, source, driver, 13, true); err != nil {
+		t.Fatal(err)
+	}
+	setup, err := BeginWrite(ctx, source, "", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer setup.Close()
+	const oldEvent = `{"id":"blank","operation_group_id":"arc","scope":"WHOLE","batch_no":null}`
+	for _, stmt := range []string{
+		`INSERT INTO users(id,username,password_hash,created_at,updated_at)
+			VALUES('legacy','legacy','test-hash','2026-11-27T00:00:00Z','2026-11-27T00:00:00Z')`,
+		`INSERT INTO dict_items(id,category,code,label,sort_no,active,created_at,updated_at) VALUES
+			('arc','inspection_operation','ARC镀膜','ARC镀膜',80,1,'2026-11-27T00:00:00Z','2026-11-27T00:00:00Z'),
+			('dmc','inspection_operation','DMC+CNC+LOGO','DMC+CNC+LOGO',90,1,'2026-11-27T00:00:00Z','2026-11-27T00:00:00Z'),
+			('oqc','inspection_operation','OQC+包装','OQC+包装',130,1,'2026-11-27T00:00:00Z','2026-11-27T00:00:00Z')`,
+		`INSERT INTO product_lots(id,shared_form_no,sample_identity,sample_identity_key,version,created_by,created_at,sample_type_id,initial_qty)
+			VALUES('work','WORK','X','X',1,'legacy','2026-11-27T00:00:00Z','sample-type-05',100),
+			('empty','EMPTY','X','X',1,'legacy','2026-11-27T00:00:00Z','sample-type-05',100),
+			('sampling','SAMPLED','X','X',1,'legacy','2026-11-27T00:00:00Z','sample-type-05',100),
+			('registered','REGISTERED','X','X',1,'legacy','2026-11-27T00:00:00Z','sample-type-05',100)`,
+		`INSERT INTO operation_groups(id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,batch_mode,version,created_by,created_at)
+			VALUES('arc','work','arc','ARC镀膜','ARC镀膜','NORMAL','general-2','OPEN','SPLIT',5,'legacy','2026-11-27T00:00:00Z'),
+			('empty-arc','empty','arc','ARC镀膜','ARC镀膜','NORMAL','general-2','OPEN','EMPTY',1,'legacy','2026-11-27T00:00:00Z'),
+			('sampling-dmc','sampling','dmc','DMC+CNC+LOGO','DMC+CNC+LOGO','SAMPLING','general-2','OPEN','EMPTY',1,'legacy','2026-11-27T00:00:00Z')`,
+		`INSERT INTO inspection_submissions(id,operation_group_id,batch_no,scope,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at)
+			VALUES('blank','arc',NULL,'WHOLE','NORMAL','ACTIVE',1,'rev-blank','legacy','2026-11-27T00:00:00Z','legacy','2026-11-27T00:00:00Z'),
+			('a','arc','1','SPLIT','NORMAL','ACTIVE',1,'rev-a','legacy','2026-11-27T00:00:00Z','legacy','2026-11-27T00:00:00Z'),
+			('b','arc','1','SPLIT','NORMAL','ACTIVE',1,'rev-b','legacy','2026-11-27T00:00:00Z','legacy','2026-11-27T00:00:00Z'),
+			('cancelled','arc','已作废','SPLIT','NORMAL','CANCELLED',2,'rev-cancelled','legacy','2026-11-27T00:00:00Z','legacy','2026-11-27T00:00:00Z'),
+			('unbound',NULL,'旧标签','SPLIT','NORMAL','ACTIVE',1,'rev-unbound','legacy','2026-11-27T00:00:00Z','legacy','2026-11-27T00:00:00Z')`,
+		`INSERT INTO submission_revisions(id,submission_id,revision_no,template_version,content_schema_version,content_json,saved_by,saved_actor_name,saved_at,is_complete,missing_fields)
+			SELECT current_revision_id,id,1,'general-2','3','{}','legacy','旧检验员',created_at,0,'[]' FROM inspection_submissions`,
+	} {
+		if _, err = setup.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = setup.Event("content_saved", "submission", "blank", nil, json.RawMessage(oldEvent), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = setup.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	before, err := Inspect(ctx, source, driver)
+	if err != nil || before.Version != 13 {
+		t.Fatal("expected a populated 0013 database", before.Version, err)
+	}
+	target := source
+	if driver == "sqlite" {
+		receipt, err := BackupSQLite(ctx, before.Target, filepath.Join(t.TempDir(), "v13-restored.db"))
+		if err != nil || receipt.SourceDigest != before.DataDigest || receipt.RestoredDigest != before.DataDigest {
+			t.Fatal("SQLite backup differs from 0013 source", err)
+		}
+		target, err = database.Open(driver, receipt.BackupPath, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer target.Close()
+	} else if container := os.Getenv("LENS_TEST_PG_DOCKER_CONTAINER"); container != "" {
+		target = restorePostgresFixture(t, source, container)
+	}
+	restored, err := Inspect(ctx, target, driver)
+	if err != nil || restored.DataDigest != before.DataDigest {
+		t.Fatal("restored v13 data differs", err)
+	}
+	if err = Upgrade(ctx, target, driver, restored.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err = CheckReady(ctx, target, driver); err != nil {
+		t.Fatal(err)
+	}
+	if target != source {
+		unchanged, err := Inspect(ctx, source, driver)
+		if err != nil || unchanged.Fingerprint != before.Fingerprint {
+			t.Fatal("upgrade changed the backup source", err)
+		}
+	}
+
+	after, err := Inspect(ctx, target, driver)
+	if err != nil || len(after.Migrations) != 14 || !slices.Equal(before.Migrations, after.Migrations[:13]) {
+		t.Fatal("changed historical migration receipts", err)
+	}
+	var preserved []string
+	if err = target.Select(&preserved, `SELECT id||':'||COALESCE(operation_group_id,'-')||':'||COALESCE(batch_no,'-')||':'||
+		batch_no_source||':'||state||':'||current_revision_id FROM inspection_submissions ORDER BY id`); err != nil || !slices.Equal(preserved, []string{
+		"a:arc:1:LEGACY:ACTIVE:rev-a", "b:arc:1:LEGACY:ACTIVE:rev-b", "blank:arc:-:LEGACY:ACTIVE:rev-blank",
+		"cancelled:arc:已作废:LEGACY:CANCELLED:rev-cancelled", "unbound:-:旧标签:LEGACY:ACTIVE:rev-unbound",
+	}) {
+		t.Fatal("legacy submissions changed", preserved, err)
+	}
+	var evidence string
+	if err = target.Get(&evidence, `SELECT after_json FROM business_events WHERE entity='submission' AND entity_id='blank'`); err != nil || evidence != oldEvent {
+		t.Fatal("legacy event changed", evidence, err)
+	}
+	var routeVersions []int
+	if err = target.Select(&routeVersions, `SELECT normal_route_version FROM product_lots ORDER BY id`); err != nil || !slices.Equal(routeVersions, []int{1, 0, 0, 1}) {
+		t.Fatal("wrong cutover route versions", routeVersions, err)
+	}
+	var routes []string
+	if err = target.Select(&routes, `SELECT product_lot_id||':'||operation_id||':'||COALESCE(previous_operation_id,'-')
+		FROM normal_route_steps ORDER BY product_lot_id,position`); err != nil || !slices.Equal(routes, []string{
+		"empty:arc:-", "empty:dmc:arc", "empty:oqc:dmc", "work:arc:-", "work:dmc:arc", "work:oqc:dmc",
+	}) {
+		t.Fatal("unsaved legacy route order", routes, err)
+	}
+	var counter string
+	if err = target.Get(&counter, `SELECT batch_no_counter FROM operation_groups WHERE id='arc'`); err != nil || counter != "0" {
+		t.Fatal("legacy labels should start a fresh counter", counter, err)
+	}
+}

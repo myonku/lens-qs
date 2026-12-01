@@ -28,7 +28,7 @@
 
 管理员标记用于账户管理，并允许跨工序填报。账户类型决定正常检验或抽检的写入范围，适用于所有账户。普通账户的工序分配存于 user_operations 关联表，以用户 ID 和工序字典项 ID 为联合主键。工序来自本地工序表同步的 inspection_operation 字典，写事务只认可启用项。用户接口使用 operation_ids 整体替换分配，旧 operation_id 作为兼容字段。权限判断集中在可替换服务中，不建立多角色/权限点系统。业务证据记录操作者 ID 和当时显示名快照，后续改名或停用不改历史。
 
-`is_read_only` 默认 `false`。启用后，台账写事务在幂等回放和业务授权前拒绝写入，含管理员和已分配工序的账户。只读账户仍可查询及导出，管理员仍可管理账户。
+`is_read_only` 默认 `false`。启用后，台账、登记、目标和人员候选维护在幂等回放前拒绝写入。只读账户仍可查询及导出，只读管理员仍可管理账户和查阅冻结候选。
 
 ### 2.2 密码与会话机制
 
@@ -59,9 +59,11 @@
 
 公共登记和合格率目标采用完整图纸目录中的稳定样品类型 ID。目录由正式图纸 CSV 装载，供所有登录用户选择。一般参考图号可通过导入维护，供样品辅助解析查询。[样品参考资料](reference-data.md)
 
-工序目录决定工序身份，模板决定展示布局。正常检验按启用工序的目录顺序填报，抽检用工序目录选择标签。当前各启用工序使用通用模板。
+工序目录提供稳定工序身份和展示顺序，模板提供字段布局。正常检验按生产批路线校验前序，抽检用启用工序选择标签。当前量测与其他工序共用通用模板。
 
-模板提供完整纸面栏目、样品字段、机台/批号位置、计数和 37×3 缺陷。当前各工序共用全部栏目，不凭名称裁剪。template_version 与每个内容版本一起保存；历史用当时的字段编码和模板解释，不能按今天的标签重写历史。
+模板提供完整纸面栏目、样品字段、机台、只读批次号及来源、计数和 37×3 缺陷。当前模板 `general-3` 对应字段结构 `4`。各内容保存模板版本，历史按当时的字段编码和模板解释。
+
+送检人、检验人、操机员和交接员的候选范围为稳定工序 ID 与纸面字段。两种检验共用名单，候选在成功保存人员文字时收录。管理员维护新增和冻结状态。读取人员候选时可通过一次请求获取该工序的四个数组。
 
 新增字典取值、标签、排序和别名属于目录维护；新增持久化字段/缺陷编码、改变统计含义须同时变更字段目录、校验、存储和 API，不能声称任意结构变化都只需配置。
 
@@ -104,7 +106,7 @@ raw_only 表示没有核心字段；partial 表示五项不齐；no_drawing 表�
 
 每次内容保存追加完整快照，记录系统操作者、系统时间、可选修改原因及前一版本 ID。取消、归组和填报状态变化记录 before/after。账户和字典维护、登录成功/失败及会话撤销记录最小必要审计，密码和完整 token 永不写入日志或审计。
 
-登记更正和初始数量首次锁定记录在生产批事件中，供历史报告回放。目标与成员配置的前后值记录在共享审计中。填报工作量按单据保存事件计算。
+登记更正和初始数量首次锁定记录在生产批事件中，供历史报告回放。目标、成员配置和管理员维护人员候选的前后值记录在共享审计中。支路联动关闭和开放各自记录组状态变化，共用事务标识。填报工作量按单据保存事件计算。
 
 业务版本用于查内容，审计用于查动作和回放对象状态；解析缓存不能替代二者。业务历史与审计不提供普通修改/删除 API。应用层追加写不等于数据库管理员无法篡改；证据保护依赖数据库权限与独立备份，不能作超出部署能力的承诺。
 
@@ -128,7 +130,7 @@ CORS 只允许配置的来源；携带凭据不能使用通配来源。允许 Au
 
 索引覆盖生产批身份、工序组、版本归属、工序/业务日、样品维度、机台和人员。汇总先固定单据版本集合，再分别聚合计数、缺陷与变化条目，避免多表 JOIN 乘倍。分组结果支持分页，不静默截断。
 
-必要验证覆盖：补丁三态、数组替换、未知与零、辅助解析不改原文、缓存确认不改历史、同类账户更正、跨类型拒绝、幂等回放、并发累计、保存/取消与统计一致、同秒历史视图、两库事务回滚及备份恢复。本文不记录工程完成率或测试通过状态。
+必要验证覆盖补丁三态、数组替换、未知与零、缓存确认、权限、幂等回放、并发累计、自动发号、人员候选去重和冻结、两支路联动、同秒历史视图、双库事务回滚及备份恢复。
 
 ## 9. 共享存储结构
 
@@ -139,6 +141,7 @@ CORS 只允许配置的来源；携带凭据不能使用通配来源。允许 Au
 | users | id,username,display_name,employee_no,department,password_hash,is_admin,is_read_only,account_type,status,failed_attempts,locked_until,last_login_at,created_at,updated_at | username唯一；非空employee_no唯一；is_read_only 默认 0；account_type/status枚举；历史引用不级联删除 |
 | sessions | id,user_id,token_hash,created_at,last_seen_at,expires_at,revoked_at,ip,user_agent | token_hash唯一；user_id+revoked_at索引；用户FK；仅令牌哈希落库 |
 | dict_items | id,category,code,label,sort_no,active,meta_json,created_at,updated_at | category+code唯一；category+active+sort_no索引；meta为合法JSON对象/null |
+| person_candidates | id,operation_id,field,combination_key,text,frozen | 工序 ID、字段、组合键联合唯一，冻结状态默认 0 |
 | measurement_units | id,code,name | 固定PIECE/片，应用只读；不存部门或组织 |
 | sample_drawings | id,seq_no,drawing_no,project_code,model_code,spec_code,size_code,side_code,class_code,is_rx,active,note,created_at,updated_at | drawing_no唯一；非空seq_no唯一；维度复合索引；is_rx可空 |
 | sample_parse_cache | id,normalized_key,raw_sample,parsed_json,verified,verified_by,verified_at,dictionary_version,parser_version,created_at,updated_at | normalized_key唯一；人工确认人可空；辅助缓存可重建，不能反向更新检验版本 |

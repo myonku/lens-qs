@@ -35,8 +35,8 @@ func TestPreviousOperationQuantityLimit(t *testing.T) {
 
 	requireReason(t, f.call("POST", "/submissions", create(b.ID, 1, 0), 409), "previous_operation_required")
 	requireReason(t, f.call("POST", "/submissions", create(c.ID, 1, 0), 409), "previous_operation_required")
-	first := f.save(a.ID, "重复", `{"counts":{"total_qty":60,"qualified_qty":55}}`)
-	f.save(b.ID, "", `{"counts":{"total_qty":55,"qualified_qty":50}}`)
+	first := f.save(a.ID, `{"counts":{"total_qty":60,"qualified_qty":55}}`)
+	f.save(b.ID, `{"counts":{"total_qty":55,"qualified_qty":50}}`)
 	if g := group(b.ID); g.State != "OPEN" {
 		t.Fatal("downstream closed against provisional output", g)
 	}
@@ -47,11 +47,11 @@ func TestPreviousOperationQuantityLimit(t *testing.T) {
 		t.Fatal("wrong quantity limit", limit)
 	}
 	requireReason(t, action(group(b.ID), "close", "收料确认", 409), "manual_short_close_not_available")
-	second := f.save(a.ID, "重复", `{"counts":{"total_qty":40,"qualified_qty":35}}`)
+	second := f.save(a.ID, `{"counts":{"total_qty":40,"qualified_qty":35}}`)
 	if g := group(a.ID); g.State != "CLOSED" || g.CloseKind != "AUTO" {
 		t.Fatal("first operation did not close at initial quantity", g)
 	}
-	f.save(b.ID, "", `{"counts":{"total_qty":35,"qualified_qty":30}}`)
+	f.save(b.ID, `{"counts":{"total_qty":35,"qualified_qty":30}}`)
 	if g := group(b.ID); g.State != "CLOSED" || g.CloseKind != "AUTO" {
 		t.Fatal("second operation did not close at final predecessor output", g)
 	}
@@ -76,7 +76,7 @@ func TestPreviousOperationQuantityLimit(t *testing.T) {
 		t.Fatal("failed upstream edit or cancellation changed the report")
 	}
 
-	f.save(c.ID, "", `{"counts":{"total_qty":78,"qualified_qty":75}}`)
+	f.save(c.ID, `{"counts":{"total_qty":78,"qualified_qty":75}}`)
 	if g := group(c.ID); g.State != "OPEN" {
 		t.Fatal("shortage should require confirmation", g)
 	}
@@ -92,7 +92,7 @@ func TestPreviousOperationQuantityLimit(t *testing.T) {
 		t.Fatal("shortage confirmation is missing from audit", audit)
 	}
 	action(group(c.ID), "reopen", "补收两片", 200)
-	f.save(c.ID, "", `{"counts":{"total_qty":2,"qualified_qty":2}}`)
+	f.save(c.ID, `{"counts":{"total_qty":2,"qualified_qty":2}}`)
 	if g := group(c.ID); g.CloseKind != "AUTO" {
 		t.Fatal("reopened group did not close at full receipt", g)
 	}
@@ -101,11 +101,12 @@ func TestPreviousOperationQuantityLimit(t *testing.T) {
 func TestPendingPredecessorOutputClosesDownstreamOnLaterEdit(t *testing.T) {
 	f := newAPI(t)
 	lot := f.register("QS-PENDING", sample05, 100)
-	a := f.group(lot.ID, f.op("A"), f.token)
-	b := f.group(lot.ID, f.op("B"), f.token)
-	f.save(a.ID, "", `{"counts":{"total_qty":90,"qualified_qty":80}}`)
-	pending := f.save(a.ID, "", `{"counts":{"total_qty":10}}`)
-	f.save(b.ID, "", `{"counts":{"total_qty":80,"qualified_qty":70}}`)
+	opA, opB := f.op("A"), f.op("B")
+	a := f.group(lot.ID, opA, f.token)
+	b := f.group(lot.ID, opB, f.token)
+	f.save(a.ID, `{"counts":{"total_qty":90,"qualified_qty":80}}`)
+	pending := f.save(a.ID, `{"counts":{"total_qty":10}}`)
+	f.save(b.ID, `{"counts":{"total_qty":80,"qualified_qty":70}}`)
 	getState := func() ledger.Group {
 		t.Helper()
 		var d ledger.GroupDetail
@@ -129,7 +130,7 @@ func TestSamplingDoesNotUseOrLockProductionQuantities(t *testing.T) {
 	for _, key := range []string{"sample-1", "sample-2"} {
 		var d ledger.Detail
 		decode(t, f.request("POST", "/api/v2/submissions",
-			fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"同号","content":{"counts":{"total_qty":150,"qualified_qty":145}}}`, b.ID),
+			fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":150,"qualified_qty":145}}}`, b.ID),
 			f.sampling, key, 201).Data, &d)
 		if d.Lot.InitialQtyLocked || d.Submission.State != "ACTIVE" {
 			t.Fatal("sampling acquired a production lock", d)
@@ -142,7 +143,7 @@ func TestSamplingDoesNotUseOrLockProductionQuantities(t *testing.T) {
 	path := "/form-registrations/" + lot.ID
 	f.call("PATCH", path, `{"expected_version":1,"reason":"核对初始生产量","initial_qty":90}`, 200)
 	a := f.group(lot.ID, opA, f.token)
-	f.save(a.ID, "", `{"counts":{"total_qty":90,"qualified_qty":80}}`)
+	f.save(a.ID, `{"counts":{"total_qty":90,"qualified_qty":80}}`)
 	requireReason(t, f.call("PATCH", path, `{"expected_version":2,"reason":"锁定后改量","initial_qty":89}`, 409), "initial_qty_locked")
 	var audit struct {
 		Items []struct{ Action, Reason string }

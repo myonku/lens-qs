@@ -16,7 +16,7 @@ import (
 	"github.com/myonku/lens-qs-api/internal/store"
 )
 
-var dimensions = []string{"product_lot_id", "shared_form_no", "sample_type_id", "sample_identity", "operation_id", "inspection_kind", "batch_no", "scope", "machine_no", "paper_unit_text", "paper_inspector", "paper_submitter", "paper_machine_operator", "paper_handover_by", "sample_project", "sample_model", "sample_spec", "sample_size", "sample_side", "sample_raw", "created_by", "last_saved_by", "inspection_day", "inspection_month"}
+var dimensions = []string{"product_lot_id", "shared_form_no", "sample_type_id", "sample_identity", "operation_id", "inspection_kind", "batch_no", "batch_no_source", "machine_no", "paper_unit_text", "paper_inspector", "paper_submitter", "paper_machine_operator", "paper_handover_by", "sample_project", "sample_model", "sample_spec", "sample_size", "sample_side", "sample_raw", "created_by", "last_saved_by", "inspection_day", "inspection_month"}
 
 func dimensionSQL(name string) string {
 	switch name {
@@ -119,7 +119,7 @@ func (h HTTP) dimensions(c *gin.Context) {
 		return
 	}
 	items := []gin.H{}
-	labels := map[string]string{"product_lot_id": "生产批ID", "shared_form_no": "共享表单号", "sample_type_id": "完整样品类型ID", "sample_identity": "完整样品类型", "operation_id": "工序", "inspection_kind": "检验类型", "batch_no": "检验批号", "scope": "整批/分批", "machine_no": "机台", "paper_unit_text": "计量单位", "paper_inspector": "纸面检验人", "paper_submitter": "送检人", "paper_machine_operator": "操机员", "paper_handover_by": "交接员", "sample_project": "项目", "sample_model": "型号", "sample_spec": "规格", "sample_size": "大小", "sample_side": "左右", "sample_raw": "样品原文", "created_by": "创建账号", "last_saved_by": "最近保存账号", "inspection_day": "检验业务日", "inspection_month": "检验业务月"}
+	labels := map[string]string{"product_lot_id": "生产批ID", "shared_form_no": "共享表单号", "sample_type_id": "完整样品类型ID", "sample_identity": "完整样品类型", "operation_id": "工序", "inspection_kind": "检验类型", "batch_no": "检验批号", "batch_no_source": "批次号来源", "machine_no": "机台", "paper_unit_text": "计量单位", "paper_inspector": "纸面检验人", "paper_submitter": "送检人", "paper_machine_operator": "操机员", "paper_handover_by": "交接员", "sample_project": "项目", "sample_model": "型号", "sample_spec": "规格", "sample_size": "大小", "sample_side": "左右", "sample_raw": "样品原文", "created_by": "创建账号", "last_saved_by": "最近保存账号", "inspection_day": "检验业务日", "inspection_month": "检验业务月"}
 	for _, name := range dimensions {
 		source := "content." + name
 		switch name {
@@ -127,7 +127,7 @@ func (h HTTP) dimensions(c *gin.Context) {
 			source = "product_lot." + name
 		case "operation_id":
 			source = "operation_group.operation_id"
-		case "inspection_kind", "batch_no", "scope", "created_by", "last_saved_by":
+		case "inspection_kind", "batch_no", "batch_no_source", "created_by", "last_saved_by":
 			source = "submission." + name
 		case "inspection_day", "inspection_month":
 			source = "derived." + name

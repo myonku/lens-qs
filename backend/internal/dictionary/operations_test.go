@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/myonku/lens-qs-api/internal/formfields"
 	"github.com/myonku/lens-qs-api/internal/store"
 )
 
@@ -93,14 +94,14 @@ func TestOperationCSVValidation(t *testing.T) {
 func TestBundledOperations(t *testing.T) {
 	db, driver := store.FixtureDB(t, true)
 	s := NewStore(db, driver)
-	if n, err := s.SyncOperationsFile(context.Background(), "../../data/inspection_operations.csv"); err != nil || n != 14 {
+	if n, err := s.SyncOperationsFile(context.Background(), "../../data/inspection_operations.csv"); err != nil || n != 15 {
 		t.Fatalf("bundled sync: %d %v", n, err)
 	}
 	items, err := s.ListItems(context.Background(), CategoryInspectionOp, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"一次加硬", "PhCh旋涂变色", "二次加硬", "ARC镀膜", "DMC+CNC+LOGO", "OQC+包装"}
+	want := []string{"一次加硬", "PhCh旋涂变色", "二次加硬", "ARC镀膜", "DMC+CNC+LOGO", "量测", "OQC+包装"}
 	if len(items) != len(want) {
 		t.Fatal("unexpected enabled operation count", len(items))
 	}
@@ -108,8 +109,8 @@ func TestBundledOperations(t *testing.T) {
 		if items[i].Label != label {
 			t.Fatalf("position %d: got %q want %q", i, items[i].Label, label)
 		}
-		templates, err := store.Templates(context.Background(), db, items[i].ID)
-		if err != nil || len(templates) != 1 || templates[0].Schema != "3" {
+		templates, err := store.Templates(context.Background(), db, items[i].ID, formfields.CurrentTemplateVersion)
+		if err != nil || len(templates) != 1 || templates[0].Schema != formfields.CurrentSchemaVersion {
 			t.Fatalf("missing template: %q %v", label, err)
 		}
 	}

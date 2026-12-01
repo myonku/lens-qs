@@ -23,6 +23,9 @@ func Register(g *gin.RouterGroup, db *sqlx.DB) {
 	g.POST("/form-registrations", h.createRegistration)
 	g.PATCH("/form-registrations/:id", h.updateRegistration)
 	g.GET("/dict/sample-types", h.sampleTypes)
+	g.GET("/inspection-operations/:operation_id/person-candidates", h.personCandidates)
+	g.POST("/inspection-operations/:operation_id/person-candidates", h.createPersonCandidate)
+	g.PATCH("/inspection-operations/:operation_id/person-candidates/:candidate_id", h.updatePersonCandidate)
 	g.GET("/pass-rate-targets", h.passRateTargets)
 	g.POST("/pass-rate-targets", h.createPassRateTarget)
 	g.PATCH("/pass-rate-targets/:id", h.updatePassRateTarget)
@@ -148,7 +151,7 @@ type newSubmission struct {
 	registrationEcho
 	Group   *string         `json:"operation_group_id"`
 	Kind    json.RawMessage `json:"inspection_kind"`
-	Batch   *string         `json:"batch_no"`
+	Batch   json.RawMessage `json:"batch_no"`
 	Content json.RawMessage `json:"content"`
 }
 
@@ -167,8 +170,16 @@ func (in newSubmission) save(r *Repository) (Detail, error) {
 	if len(in.Content) == 0 {
 		return Detail{}, httpx.BadRequest("content 必填")
 	}
-	return r.Save(SaveInput{GroupID: in.Group, BatchNo: in.Batch, BatchSet: true, Patch: in.Content, Registration: in.registrationEcho})
+	return r.Save(SaveInput{GroupID: in.Group, Patch: in.Content, Registration: in.registrationEcho})
 }
+
+func rejectBatchNo(raw json.RawMessage) error {
+	if len(raw) != 0 {
+		return httpx.BadRequest("检验批次号由系统分配", gin.H{"reason": "batch_no_read_only", "path": "batch_no"})
+	}
+	return nil
+}
+
 func (h HTTP) createSubmission(c *gin.Context) {
 	var in newSubmission
 	raw, e := body(c, &in)
@@ -176,11 +187,31 @@ func (h HTTP) createSubmission(c *gin.Context) {
 		httpx.Fail(c, e)
 		return
 	}
+	if e = rejectBatchNo(in.Batch); e != nil {
+		httpx.Fail(c, e)
+		return
+	}
 	h.write(c, raw, 201, inspectionWrite, func(r *Repository) (Mutation, error) { d, e := in.save(r); return Mutation{Details: []Detail{d}}, e }, func(m Mutation) any { return m.Details[0] })
 }
+
+func batchItemError(err error, index int) error {
+	he, ok := err.(*httpx.Error)
+	if !ok {
+		return err
+	}
+	var details map[string]any
+	raw, _ := json.Marshal(he.Details)
+	_ = json.Unmarshal(raw, &details)
+	if details == nil {
+		details = map[string]any{}
+	}
+	details["index"] = index
+	return httpx.NewError(he.Status, he.Code, he.Message, details)
+}
+
 func (h HTTP) batch(c *gin.Context) {
 	var in struct {
-		Items []newSubmission `json:"items"`
+		Items []json.RawMessage `json:"items"`
 	}
 	raw, e := body(c, &in)
 	if e != nil {
@@ -191,22 +222,22 @@ func (h HTTP) batch(c *gin.Context) {
 		httpx.Fail(c, httpx.BadRequest("items 必须 1–100 项"))
 		return
 	}
+	items := make([]newSubmission, len(in.Items))
+	for i, rawItem := range in.Items {
+		if e = httpx.DecodeStrict(rawItem, &items[i]); e == nil {
+			e = rejectBatchNo(items[i].Batch)
+		}
+		if e != nil {
+			httpx.Fail(c, batchItemError(e, i))
+			return
+		}
+	}
 	h.write(c, raw, 201, inspectionWrite, func(r *Repository) (Mutation, error) {
 		m := Mutation{Details: []Detail{}}
-		for i, item := range in.Items {
+		for i, item := range items {
 			d, e := item.save(r)
 			if e != nil {
-				if he, ok := e.(*httpx.Error); ok {
-					det := map[string]any{"index": i}
-					b, _ := json.Marshal(he.Details)
-					_ = json.Unmarshal(b, &det)
-					if det == nil {
-						det = map[string]any{}
-					}
-					det["index"] = i
-					return Mutation{}, httpx.NewError(he.Status, he.Code, he.Message, det)
-				}
-				return Mutation{}, e
+				return Mutation{}, batchItemError(e, i)
 			}
 			m.Details = append(m.Details, d)
 		}
@@ -220,15 +251,19 @@ func (h HTTP) save(c *gin.Context) {
 		Patch    json.RawMessage        `json:"patch"`
 		Reason   *string                `json:"reason"`
 		Group    httpx.Optional[string] `json:"operation_group_id"`
-		Batch    httpx.Optional[string] `json:"batch_no"`
+		Batch    json.RawMessage        `json:"batch_no"`
 	}
 	raw, e := body(c, &in)
 	if e != nil {
 		httpx.Fail(c, e)
 		return
 	}
+	if e = rejectBatchNo(in.Batch); e != nil {
+		httpx.Fail(c, e)
+		return
+	}
 	h.write(c, raw, 200, inspectionWrite, func(r *Repository) (Mutation, error) {
-		d, e := r.Save(SaveInput{ID: c.Param("id"), ExpectedVersion: in.Expected, GroupID: in.Group.Value, GroupSet: in.Group.Set, BatchNo: in.Batch.Value, BatchSet: in.Batch.Set, Patch: in.Patch, Reason: in.Reason, Registration: in.registrationEcho})
+		d, e := r.Save(SaveInput{ID: c.Param("id"), ExpectedVersion: in.Expected, GroupID: in.Group.Value, GroupSet: in.Group.Set, Patch: in.Patch, Reason: in.Reason, Registration: in.registrationEcho})
 		return Mutation{Details: []Detail{d}}, e
 	}, func(m Mutation) any { return m.Details[0] })
 }
@@ -276,8 +311,10 @@ func (h HTTP) groupState(c *gin.Context) {
 			return Mutation{}, e
 		}
 		gd, e := groupDetail(r.w.Context, r.w, g.ID)
-		return Mutation{Group: &g, Progress: &gd.Progress}, e
-	}, func(m Mutation) any { return GroupDetail{*m.Group, *m.Progress} })
+		return Mutation{Group: &g, Progress: &gd.Progress, Completion: gd.Completion}, e
+	}, func(m Mutation) any {
+		return GroupDetail{Group: *m.Group, Progress: *m.Progress, Completion: m.Completion}
+	})
 }
 func (h HTTP) lot(c *gin.Context) {
 	if !query(c) {
@@ -352,7 +389,8 @@ func (h HTTP) groups(c *gin.Context) {
 		return
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
-		if _, e := getLot(ctx, q, c.Param("id")); e != nil {
+		lot, e := getLot(ctx, q, c.Param("id"))
+		if e != nil {
 			return nil, e
 		}
 		var rows []struct {
@@ -372,9 +410,16 @@ func (h HTTP) groups(c *gin.Context) {
 		if e := q.SelectContext(ctx, &rows, q.Rebind(sqlQuery), args...); e != nil {
 			return nil, e
 		}
+		var route normalRoute
+		if kind != "SAMPLING" {
+			route, e = loadNormalRoute(ctx, q, lot)
+			if e != nil {
+				return nil, e
+			}
+		}
 		items := []GroupDetail{}
 		for _, row := range rows {
-			items = append(items, GroupDetail{row.Group, Progress{row.Registered, row.Active, row.Cancelled, row.Incomplete}})
+			items = append(items, GroupDetail{Group: row.Group, Progress: Progress{row.Registered, row.Active, row.Cancelled, row.Incomplete}, Completion: route.completion(row.Group)})
 		}
 		return gin.H{"items": items, "total": len(items)}, nil
 	})

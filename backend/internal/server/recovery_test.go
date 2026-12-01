@@ -28,7 +28,7 @@ func TestG2BusinessBackupRestoreReport(t *testing.T) {
 	lot := f.lot()
 	op := f.op("A")
 	g := f.group(lot.ID, op, f.token)
-	d := f.save(g.ID, "a", record)
+	d := f.save(g.ID, record)
 	f.call("PATCH", "/submissions/"+d.Submission.ID, `{"expected_version":1,"patch":{"counts":{"qualified_qty":90,"defect_qty":10}}}`, 200)
 	f.call("POST", "/submissions/"+d.Submission.ID+"/cancel", `{"expected_version":2,"reason":"保留取消证据"}`, 200)
 	report := f.call("GET", "/reports/product-lots/"+lot.ID, "", 200)

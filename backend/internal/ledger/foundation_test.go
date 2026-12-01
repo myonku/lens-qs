@@ -80,7 +80,7 @@ func (f *fixture) legacySubmission(raw string) Detail {
 	f.t.Helper()
 	return f.run("NORMAL", func(r *Repository) (Mutation, error) {
 		w := r.w
-		s := Submission{ID: id.New(), CurrentRevisionID: id.New(), Scope: "WHOLE", Kind: "NORMAL", State: "ACTIVE", Version: 1,
+		s := Submission{ID: id.New(), CurrentRevisionID: id.New(), Scope: "WHOLE", BatchNoSource: "LEGACY", Kind: "NORMAL", State: "ACTIVE", Version: 1,
 			CreatedBy: w.Actor.ID, CreatedAt: w.Time, LastSavedBy: w.Actor.ID, LastSavedAt: w.Time}
 		c, err := Merge(EmptyContent(), []byte(raw), s.Kind)
 		if err != nil {
@@ -354,7 +354,7 @@ func TestG1AuthorizationBeforeRetryAndVersionConflict(t *testing.T) {
 	}
 }
 
-func TestG1IdentityAndOptionalBatchLabels(t *testing.T) {
+func TestG1IdentityAndBatchNumbers(t *testing.T) {
 	f := newFixture(t)
 	// The form number is case-sensitive and unique across sample types.
 	f.run("NORMAL", func(r *Repository) (Mutation, error) {
@@ -371,24 +371,23 @@ func TestG1IdentityAndOptionalBatchLabels(t *testing.T) {
 	if e == nil {
 		t.Fatal("duplicate identity replaced")
 	}
-	batch := " c "
-	first := f.save(SaveInput{GroupID: &f.normal.ID, BatchNo: &batch, Patch: []byte(`{"counts":{"total_qty":900}}`)})
-	if first.Submission.BatchNo == nil || *first.Submission.BatchNo != "c" {
-		t.Fatal("batch trim")
+	first := f.save(SaveInput{GroupID: &f.normal.ID, Patch: []byte(`{"counts":{"total_qty":900}}`)})
+	if first.Submission.BatchNo == nil || *first.Submission.BatchNo != "1" {
+		t.Fatal("first number")
 	}
-	f.save(SaveInput{GroupID: &f.normal.ID, BatchNo: ptr("c"), Patch: []byte(`{"counts":{"total_qty":0}}`)})
 	f.save(SaveInput{GroupID: &f.normal.ID, Patch: []byte(`{"counts":{"total_qty":0}}`)})
-	changed := f.save(SaveInput{ID: first.Submission.ID, ExpectedVersion: 1, BatchSet: true, BatchNo: nil})
-	if changed.Submission.BatchNo != nil || changed.Submission.Scope != "WHOLE" {
-		t.Fatal("grouped batch label could not be cleared", changed)
+	f.save(SaveInput{GroupID: &f.normal.ID, Patch: []byte(`{"counts":{"total_qty":0}}`)})
+	changed := f.save(SaveInput{ID: first.Submission.ID, ExpectedVersion: 1, Patch: []byte(`{"remark":"更正"}`)})
+	if changed.Submission.BatchNo == nil || *changed.Submission.BatchNo != "1" {
+		t.Fatal("correction changed the group number", changed)
 	}
 	f.run("SAMPLING", func(r *Repository) (Mutation, error) {
-		d, e := r.Save(SaveInput{GroupID: &f.sampling.ID, BatchNo: ptr("c"), Patch: []byte(`{}`)})
+		d, e := r.Save(SaveInput{GroupID: &f.sampling.ID, Patch: []byte(`{}`)})
 		return Mutation{Details: []Detail{d}}, e
 	})
 	f.save(SaveInput{ID: first.Submission.ID, ExpectedVersion: 2, Patch: []byte(`{"counts":{"total_qty":1000}}`)})
 	unassigned := f.legacySubmission(`{}`)
-	for i, in := range []SaveInput{{GroupID: &f.normal.ID, BatchNo: ptr("new"), Patch: []byte(`{}`)}, {ID: unassigned.Submission.ID, ExpectedVersion: 1, GroupID: &f.normal.ID, BatchNo: ptr("new"), BatchSet: true, Patch: []byte(`{}`)}} {
+	for i, in := range []SaveInput{{GroupID: &f.normal.ID, Patch: []byte(`{}`)}, {ID: unassigned.Submission.ID, ExpectedVersion: 1, GroupID: &f.normal.ID, Patch: []byte(`{}`)}} {
 		_, _, e = Write(context.Background(), f.db, Request{ActorID: "NORMAL", Key: fmt.Sprint("closed", i), Method: "POST", Path: "internal"}, nil, func(r *Repository) (Mutation, error) { _, e := r.Save(in); return Mutation{}, e })
 		if e == nil {
 			t.Fatal("closed group accepted new/bind")

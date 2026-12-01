@@ -67,7 +67,7 @@ func TestG1EmptyAndLegacyPreservation(t *testing.T) {
 	}
 	empty, emptyDriver := FixtureDB(t, true)
 	var schemas []string
-	if e = empty.Select(&schemas, `SELECT definition FROM field_schemas`); e != nil || len(schemas) != 2 {
+	if e = empty.Select(&schemas, `SELECT definition FROM field_schemas`); e != nil || len(schemas) != 3 {
 		t.Fatal(e)
 	}
 	if e = CheckReady(ctx, empty, emptyDriver); e != nil {
@@ -194,9 +194,26 @@ func TestG1PostgresBackupRestore(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
+	restore := restorePostgresFixture(t, db, container)
+	copy, e := Inspect(ctx, restore, "postgres")
+	if e != nil || copy.DataDigest != source.DataDigest {
+		t.Fatal("restored digest differs", e)
+	}
+	if e = Rebuild(ctx, restore, "postgres", copy.Fingerprint); e != nil {
+		t.Fatal(e)
+	}
+	sourceAfter, e := Inspect(ctx, db, "postgres")
+	if e != nil || sourceAfter.Fingerprint != source.Fingerprint {
+		t.Fatal("source changed", e)
+	}
+}
+
+func restorePostgresFixture(t *testing.T, db *database.DB, container string) *database.DB {
+	t.Helper()
 	var schema, sourceDB string
-	db.Get(&schema, `SELECT current_schema()`)
-	db.Get(&sourceDB, `SELECT current_database()`)
+	if err := db.QueryRow(`SELECT current_schema(),current_database()`).Scan(&schema, &sourceDB); err != nil {
+		t.Fatal(err)
+	}
 	if !strings.HasPrefix(schema, "g1_") {
 		t.Fatal("unsafe backup schema")
 	}
@@ -226,18 +243,8 @@ func TestG1PostgresBackupRestore(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	defer restore.Close()
-	copy, e := Inspect(ctx, restore, "postgres")
-	if e != nil || copy.DataDigest != source.DataDigest {
-		t.Fatal("restored digest differs", e)
-	}
-	if e = Rebuild(ctx, restore, "postgres", copy.Fingerprint); e != nil {
-		t.Fatal(e)
-	}
-	sourceAfter, e := Inspect(ctx, db, "postgres")
-	if e != nil || sourceAfter.Fingerprint != source.Fingerprint {
-		t.Fatal("source changed", e)
-	}
+	t.Cleanup(func() { restore.Close() })
+	return restore
 }
 
 func TestG1EmptyAndLegacyHaveIdenticalSchema(t *testing.T) {
@@ -298,7 +305,7 @@ func TestG1EmptyAndLegacyHaveIdenticalSchema(t *testing.T) {
 			t.Fatal("unit seed differs", e)
 		}
 		var versions []string
-		if e = db.Select(&versions, `SELECT version FROM field_schemas ORDER BY version`); e != nil || strings.Join(versions, ",") != "2,3" {
+		if e = db.Select(&versions, `SELECT version FROM field_schemas ORDER BY version`); e != nil || strings.Join(versions, ",") != "2,3,4" {
 			t.Fatal(e)
 		}
 	}

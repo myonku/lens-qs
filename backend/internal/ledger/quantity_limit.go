@@ -4,245 +4,285 @@ import (
 	"database/sql"
 	"fmt"
 	"math"
-	"slices"
 	"strings"
 
 	"github.com/myonku/lens-qs-api/internal/pkg/httpx"
 )
-
-const activeGroupRevisions = ` FROM inspection_submissions s
-	JOIN submission_revisions r ON r.id=s.current_revision_id AND r.submission_id=s.id
-	WHERE s.operation_group_id=? AND s.state='ACTIVE'`
-
-type normalOperation struct {
-	ID      string  `db:"id"`
-	Label   string  `db:"label"`
-	GroupID *string `db:"group_id"`
-}
-
-func (r *Repository) normalRoute(group Group) ([]normalOperation, int, error) {
-	w := r.w
-	var route []normalOperation
-	err := w.SelectContext(w.Context, &route, w.Rebind(`SELECT d.id,d.label,g.id AS group_id
-		FROM dict_items d LEFT JOIN operation_groups g
-		  ON g.operation_id=d.id AND g.product_lot_id=? AND g.inspection_kind='NORMAL'
-		WHERE d.category='inspection_operation' AND d.active=1 AND d.code<>'GENERAL'
-		ORDER BY d.sort_no,d.code`), group.LotID)
-	if err != nil {
-		return nil, 0, err
-	}
-	at := slices.IndexFunc(route, func(op normalOperation) bool { return op.ID == group.OperationID })
-	if at == -1 {
-		return nil, 0, invalid("operation_outside_normal_route", "operation_id")
-	}
-	return route, at, nil
-}
-
-func previousOperationRequired(operation normalOperation) error {
-	return httpx.Conflict(fmt.Sprintf("请先填报上一道工序「%s」", operation.Label), map[string]any{
-		"reason": "previous_operation_required", "previous_operation_id": operation.ID,
-		"previous_operation_label": operation.Label, "previous_operation_group_id": operation.GroupID,
-	})
-}
 
 type operationQuantities struct {
 	active, totalsKnown, qualifiedKnown int
 	total, qualified                    int64
 }
 
-func (q operationQuantities) allTotalsKnown() bool {
-	return q.active > 0 && q.active == q.totalsKnown
+func (q *operationQuantities) add(total, qualified sql.NullInt64) {
+	q.active++
+	if total.Valid {
+		q.totalsKnown++
+		q.total += min(total.Int64, math.MaxInt64-q.total)
+	}
+	if qualified.Valid && (!total.Valid || qualified.Int64 <= total.Int64) {
+		q.qualifiedKnown++
+		q.qualified += min(qualified.Int64, math.MaxInt64-q.qualified)
+	}
 }
 
-func (r *Repository) operationQuantities(groupID string) (operationQuantities, error) {
-	w := r.w
-	rows, err := w.QueryxContext(w.Context, w.Rebind(`SELECT r.total_qty,r.qualified_qty`+activeGroupRevisions), groupID)
-	if err != nil {
-		return operationQuantities{}, err
+func (q operationQuantities) allTotalsKnown() bool { return q.active == q.totalsKnown }
+
+func (s *normalStep) groupID() *string {
+	if s.group.ID == "" {
+		return nil
 	}
-	defer rows.Close()
-	var q operationQuantities
-	for rows.Next() {
-		var total, qualified sql.NullInt64
-		if err := rows.Scan(&total, &qualified); err != nil {
-			return q, err
+	return &s.group.ID
+}
+
+func previousOperationRequired(operation *normalStep) error {
+	return httpx.Conflict(fmt.Sprintf("请先填报上一道工序「%s」", operation.Label), map[string]any{
+		"reason": "previous_operation_required", "previous_operation_id": operation.ID,
+		"previous_operation_label": operation.Label, "previous_operation_group_id": operation.groupID(),
+	})
+}
+
+type quantityBasis struct {
+	previous        *normalStep
+	linked          *normalStep
+	quantities      operationQuantities
+	available       int64
+	final           bool
+	zeroOK          bool
+	emptyPreviousOK bool
+}
+
+func (route normalRoute) basis(step *normalStep) quantityBasis {
+	b := quantityBasis{previous: route.previous(step), linked: route.linked(step), quantities: step.quantities, available: *route.lot.InitialQty, final: true}
+	if b.linked != nil {
+		other := b.linked.quantities
+		b.quantities.active += other.active
+		b.quantities.totalsKnown += other.totalsKnown
+		b.quantities.total += min(other.total, math.MaxInt64-b.quantities.total)
+		b.zeroOK = true
+	}
+	if b.previous != nil {
+		p := b.previous.quantities
+		b.available = min(b.available, p.qualified)
+		b.final = b.previous.group.State == "CLOSED" && p.allTotalsKnown() && p.active == p.qualifiedKnown
+		if partner := route.linked(b.previous); partner != nil {
+			// An empty, closed combined step has final output zero. The
+			// measurement side must also have completed before OQC can finish.
+			b.final = b.final && partner.group.State == "CLOSED"
+			b.zeroOK = true
+			b.emptyPreviousOK = true
+		} else {
+			b.final = b.final && p.active > 0
 		}
-		q.active++
-		if total.Valid {
-			q.totalsKnown++
-			q.total += min(total.Int64, math.MaxInt64-q.total)
+	}
+	return b
+}
+
+func (b quantityBasis) canCloseManually() bool {
+	q := b.quantities
+	return b.previous != nil && b.final && q.active > 0 && q.allTotalsKnown() && q.total < b.available
+}
+
+func (b quantityBasis) canCloseAutomatically() bool {
+	q := b.quantities
+	return b.final && q.allTotalsKnown() && q.total == b.available && (q.active > 0 || b.zeroOK)
+}
+
+type Completion struct {
+	AvailableQty           int64   `json:"available_qty"`
+	TargetQty              *int64  `json:"target_qty"`
+	RecordedQty            int64   `json:"recorded_qty"`
+	PendingTotalCount      int     `json:"pending_total_count"`
+	LinkedOperationID      *string `json:"linked_operation_id,omitempty"`
+	LinkedOperationGroupID *string `json:"linked_operation_group_id,omitempty"`
+	CanClose               bool    `json:"can_close"`
+	CanReopen              bool    `json:"can_reopen"`
+}
+
+func (route normalRoute) completion(group Group) *Completion {
+	step := route.find(group.OperationID)
+	if group.Kind != "NORMAL" || route.lot.InitialQty == nil || step == nil {
+		return nil
+	}
+	b := route.basis(step)
+	c := &Completion{
+		AvailableQty: b.available, RecordedQty: b.quantities.total,
+		PendingTotalCount: b.quantities.active - b.quantities.totalsKnown,
+		CanClose:          group.State == "OPEN" && b.canCloseManually(), CanReopen: group.CloseKind == "MANUAL",
+	}
+	if b.final {
+		c.TargetQty = &b.available
+	}
+	if b.linked != nil {
+		c.LinkedOperationID, c.LinkedOperationGroupID = &b.linked.ID, b.linked.groupID()
+	}
+	return c
+}
+
+func checkNormalQuantity(step *normalStep, basis quantityBasis, initial int64) error {
+	q := basis.quantities
+	label := fmt.Sprintf("工序「%s」累计检验总数", step.Label)
+	if basis.linked != nil {
+		label = "DMC+CNC+LOGO 与量测两支路累计检验总数"
+		if step.groupID() == nil {
+			step = basis.linked
 		}
-		if qualified.Valid && (!total.Valid || qualified.Int64 <= total.Int64) {
-			q.qualifiedKnown++
-			q.qualified += min(qualified.Int64, math.MaxInt64-q.qualified)
-		}
 	}
-	return q, rows.Err()
-}
-
-type operationOutput struct {
-	state string
-	operationQuantities
-}
-
-func (o operationOutput) final() bool {
-	return o.state == "CLOSED" && o.allTotalsKnown() && o.active == o.qualifiedKnown
-}
-
-func (r *Repository) previousOutput(op normalOperation) (operationOutput, error) {
-	if op.GroupID == nil {
-		return operationOutput{}, nil
-	}
-	w := r.w
-	var out operationOutput
-	if err := w.GetContext(w.Context, &out.state, w.Rebind(`SELECT reporting_state FROM operation_groups WHERE id=?`), *op.GroupID); err != nil {
-		return out, err
-	}
-	var err error
-	out.operationQuantities, err = r.operationQuantities(*op.GroupID)
-	return out, err
-}
-
-func checkNormalQuantity(group Group, q operationQuantities, initial int64, previous *normalOperation, output operationOutput) error {
 	if q.total > initial {
-		return httpx.Validation(fmt.Sprintf("工序「%s」累计检验总数 %d 片不能超过初始生产批数量 %d 片", group.OperationLabel, q.total, initial), map[string]any{
+		return httpx.Validation(fmt.Sprintf("%s %d 片不能超过初始生产批数量 %d 片", label, q.total, initial), map[string]any{
 			"reason": "total_qty_exceeds_initial_qty", "path": "counts.total_qty",
-			"operation_group_id": group.ID, "operation_id": group.OperationID, "operation_label": group.OperationLabel,
+			"operation_group_id": step.groupID(), "operation_id": step.ID, "operation_label": step.Label,
 			"total_qty": q.total, "initial_qty": initial,
 		})
 	}
+	previous := basis.previous
 	if previous == nil || q.active == 0 {
 		return nil
 	}
-	if output.active == 0 {
-		return previousOperationRequired(*previous)
+	if previous.quantities.active == 0 && !basis.emptyPreviousOK {
+		return previousOperationRequired(previous)
 	}
-	if q.total > output.qualified {
-		return httpx.Validation(fmt.Sprintf("工序「%s」累计检验总数 %d 片不能超过上一道工序「%s」已提交的累计合格数 %d 片",
-			group.OperationLabel, q.total, previous.Label, output.qualified), map[string]any{
+	if q.total > previous.quantities.qualified {
+		return httpx.Validation(fmt.Sprintf("%s %d 片不能超过上一道工序「%s」已提交的累计合格数 %d 片",
+			label, q.total, previous.Label, previous.quantities.qualified), map[string]any{
 			"reason": "total_qty_exceeds_previous_operation_qualified_qty", "path": "counts.total_qty",
-			"operation_group_id": group.ID, "operation_label": group.OperationLabel, "total_qty": q.total,
-			"previous_operation_group_id": previous.GroupID, "previous_operation_label": previous.Label,
-			"previous_operation_qualified_qty": output.qualified,
+			"operation_group_id": step.groupID(), "operation_label": step.Label, "total_qty": q.total,
+			"previous_operation_group_id": previous.groupID(), "previous_operation_label": previous.Label,
+			"previous_operation_qualified_qty": previous.quantities.qualified,
 		})
 	}
 	return nil
 }
 
-// Reconcile after publishing the pending revision or cancellation in the write
-// transaction. A downstream conflict rolls back the initiating change as well.
-func (r *Repository) reconcileNormal(group Group, initial int64, batchMode string, resetManual, touch bool) error {
-	route, start, err := r.normalRoute(group)
-	if err != nil {
-		return err
-	}
-	var output operationOutput
-	if start > 0 {
-		output, err = r.previousOutput(route[start-1])
-		if err != nil {
-			return err
+// Steps are ordered by dependency. Reachability follows the saved edges and
+// treats the two ARC consumers as one quantity and completion calculation.
+func (r *Repository) reconcileNormal(route normalRoute, start *normalStep, resetManual, touch bool) error {
+	affected := map[string]bool{start.ID: true}
+	arcStateChanged := false
+	for i := range route.steps {
+		step := &route.steps[i]
+		if step == route.measure {
+			continue
 		}
-	}
-	for i := start; i < len(route) && route[i].GroupID != nil; i++ {
-		current := group
-		if i != start {
-			current, err = readOne[Group](r.w.Context, r.w, `SELECT * FROM operation_groups WHERE id=?`, *route[i].GroupID)
-			if err != nil {
+		previous := route.previous(step)
+		reached := affected[step.ID] || (previous != nil && affected[previous.ID])
+		if partner := route.linked(step); partner != nil {
+			if !reached && !affected[partner.ID] {
+				continue
+			}
+			affected[step.ID], affected[partner.ID] = true, true
+			pairTouched := (touch && (start == step || start == partner || start == previous)) || arcStateChanged
+			if err := r.reconcileStep(route, step, (start == step || start == partner) && resetManual, pairTouched); err != nil {
 				return err
 			}
+		} else if reached {
+			affected[step.ID] = true
+			oldState := step.group.State
+			if err := r.reconcileStep(route, step, step == start && resetManual, step == start && touch); err != nil {
+				return err
+			}
+			if step.Code == arcCode {
+				arcStateChanged = oldState != step.group.State
+			}
 		}
-		q, err := r.operationQuantities(current.ID)
-		if err != nil {
-			return err
+	}
+	return nil
+}
+
+func (r *Repository) reconcileStep(route normalRoute, step *normalStep, resetManual, touch bool) error {
+	b := route.basis(step)
+	if err := checkNormalQuantity(step, b, *route.lot.InitialQty); err != nil {
+		return err
+	}
+	closeKind := ""
+	switch {
+	case b.canCloseAutomatically():
+		closeKind = "AUTO"
+	case !resetManual && step.group.CloseKind == "MANUAL" && b.canCloseManually():
+		closeKind = "MANUAL"
+	}
+	for _, member := range []*normalStep{step, b.linked} {
+		if member == nil {
+			continue
 		}
-		var previous *normalOperation
-		target, final := initial, true
-		if i > 0 {
-			previous = &route[i-1]
-			target, final = min(initial, output.qualified), output.final()
-		}
-		if err = checkNormalQuantity(current, q, initial, previous, output); err != nil {
-			return err
-		}
-		next := current
-		if i == start {
-			next.Mode = batchMode
-		}
-		next.State, next.CloseKind = "OPEN", ""
-		if final && q.allTotalsKnown() {
-			switch {
-			case q.total == target:
-				next.State, next.CloseKind = "CLOSED", "AUTO"
-			case i > 0 && current.CloseKind == "MANUAL" && !(resetManual && i == start):
-				next.State, next.CloseKind = "CLOSED", current.CloseKind
+		if member.groupID() == nil {
+			// Only a coupled closure creates a missing zero-quantity group.
+			if b.linked == nil || closeKind == "" {
+				continue
+			}
+			if err := r.ensureNormalGroup(route.lot.ID, member); err != nil {
+				return err
 			}
 		}
 		action := "submissions_changed"
-		if current.State != next.State || current.CloseKind != next.CloseKind {
-			action = "auto_reopen"
-			if next.State == "CLOSED" {
-				action = "auto_close"
+		if member.group.CloseKind != closeKind || (member.group.State == "CLOSED") != (closeKind != "") {
+			action = "auto_close"
+			if closeKind == "" {
+				action = "auto_reopen"
 			}
 		}
-		if action != "submissions_changed" || (i == start && touch) {
-			if _, err = r.recordGroupChange(current, next, action, nil); err != nil {
+		if action != "submissions_changed" || touch {
+			if err := r.changeCompletion(member, closeKind, action, nil); err != nil {
 				return err
 			}
 		}
-		output = operationOutput{next.State, q}
 	}
 	return nil
+}
+
+func (r *Repository) changeCompletion(step *normalStep, closeKind, action string, reason *string) error {
+	before, after := step.group, step.group
+	after.State, after.CloseKind = "OPEN", closeKind
+	if closeKind != "" {
+		after.State = "CLOSED"
+	}
+	next, err := r.recordGroupChange(before, after, action, reason)
+	if err == nil {
+		step.group = next
+	}
+	return err
 }
 
 func (r *Repository) recordGroupChange(before, after Group, action string, reason *string) (Group, error) {
 	w := r.w
 	after.Version++
-	_, err := w.ExecContext(w.Context, w.Rebind(`UPDATE operation_groups
-		SET reporting_state=?,close_kind=?,batch_mode=?,version=? WHERE id=? AND version=?`),
-		after.State, after.CloseKind, after.Mode, after.Version, after.ID, before.Version)
-	if err == nil {
-		err = w.Event(action, "operation_group", after.ID, before, after, reason)
+	res, err := w.ExecContext(w.Context, w.Rebind(`UPDATE operation_groups
+		SET reporting_state=?,close_kind=?,version=?,batch_no_counter=? WHERE id=? AND version=?`),
+		after.State, after.CloseKind, after.Version, after.BatchCounter, after.ID, before.Version)
+	if err != nil {
+		return after, err
 	}
-	return after, err
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return after, err
+	}
+	if rows != 1 {
+		return after, reasonConflict("version_conflict")
+	}
+	return after, w.Event(action, "operation_group", after.ID, before, after, reason)
 }
 
-func (r *Repository) submissionChanged(group Group, initial *int64, quantitiesChanged, resetManual, batchChanged bool) error {
-	mode := group.Mode
-	if batchChanged {
-		var counts struct {
-			Active int `db:"active"`
-			Named  int `db:"named"`
-		}
-		w := r.w
-		if err := w.GetContext(w.Context, &counts, w.Rebind(`SELECT COUNT(*) active,COUNT(batch_no) named
-			FROM inspection_submissions WHERE operation_group_id=? AND state='ACTIVE'`), group.ID); err != nil {
+func (r *Repository) submissionChanged(group Group, lot ProductLot, quantitiesChanged, resetManual, membershipChanged bool) error {
+	if group.Kind == "NORMAL" && lot.InitialQty != nil && quantitiesChanged {
+		route, err := loadNormalRoute(r.w.Context, r.w, lot)
+		if err != nil {
 			return err
 		}
-		mode = "EMPTY"
-		if counts.Named > 0 {
-			mode = "SPLIT"
-		} else if counts.Active > 0 {
-			mode = "WHOLE"
+		step := route.find(group.OperationID)
+		if step == nil {
+			return invalid("operation_outside_normal_route", "operation_id")
 		}
+		// New membership advances the group's version and counter together.
+		step.group.BatchCounter = group.BatchCounter
+		return r.reconcileNormal(route, step, resetManual, true)
 	}
-	if group.Kind == "NORMAL" && initial != nil && quantitiesChanged {
-		return r.reconcileNormal(group, *initial, mode, resetManual, true)
-	}
-	if batchChanged {
-		after := group
-		after.Mode = mode
-		if after.Kind == "SAMPLING" {
-			after.State = "OPEN"
-		}
-		_, err := r.recordGroupChange(group, after, "submissions_changed", nil)
+	if membershipChanged {
+		_, err := r.recordGroupChange(group, group, "submissions_changed", nil)
 		return err
 	}
 	return nil
 }
 
-// The manual endpoint confirms a shortage against finalized predecessor output.
-// Reopening is reserved for a manual confirmation. Quantity changes also
-// recompute the automatic state through the ordinary submission path.
 func (r *Repository) GroupState(id string, expected int64, closed bool, reason string) (Group, error) {
 	if err := checkExpectedVersion(expected); err != nil {
 		return Group{}, err
@@ -267,39 +307,40 @@ func (r *Repository) GroupState(id string, expected int64, closed bool, reason s
 	if err != nil {
 		return g, err
 	}
-	next, action := g, "manual_reopen"
-	if closed {
-		route, at, err := r.normalRoute(g)
-		if err != nil {
-			return g, err
-		}
-		if at == 0 {
-			return g, reasonConflict("manual_short_close_requires_predecessor")
-		}
-		output, err := r.previousOutput(route[at-1])
-		if err != nil {
-			return g, err
-		}
-		q, err := r.operationQuantities(g.ID)
-		if err != nil {
-			return g, err
-		}
-		if !output.final() || !q.allTotalsKnown() || q.total >= min(*lot.InitialQty, output.qualified) {
-			return g, reasonConflict("manual_short_close_not_available")
-		}
-		next.State, next.CloseKind, action = "CLOSED", "MANUAL", "manual_close"
-	} else {
-		if g.CloseKind != "MANUAL" {
-			return g, reasonConflict("manual_reopen_requires_manual_close")
-		}
-		next.State, next.CloseKind = "OPEN", ""
-	}
-	next, err = r.recordGroupChange(g, next, action, &reason)
+	route, err := loadNormalRoute(r.w.Context, r.w, lot)
 	if err != nil {
 		return g, err
 	}
-	if err := r.reconcileNormal(next, *lot.InitialQty, next.Mode, false, false); err != nil {
+	step := route.find(g.OperationID)
+	if step == nil {
+		return g, invalid("operation_outside_normal_route", "operation_id")
+	}
+	b := route.basis(step)
+	closeKind, action := "", "manual_reopen"
+	if closed {
+		if b.previous == nil {
+			return g, reasonConflict("manual_short_close_requires_predecessor")
+		}
+		if !b.canCloseManually() {
+			return g, reasonConflict("manual_short_close_not_available")
+		}
+		closeKind, action = "MANUAL", "manual_close"
+	} else if g.CloseKind != "MANUAL" {
+		return g, reasonConflict("manual_reopen_requires_manual_close")
+	}
+	for _, member := range []*normalStep{step, b.linked} {
+		if member == nil {
+			continue
+		}
+		if err := r.ensureNormalGroup(lot.ID, member); err != nil {
+			return g, err
+		}
+		if err := r.changeCompletion(member, closeKind, action, &reason); err != nil {
+			return g, err
+		}
+	}
+	if err := r.reconcileNormal(route, step, false, false); err != nil {
 		return g, err
 	}
-	return next, nil
+	return step.group, nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -33,7 +34,7 @@ func (f *apiFixture) legacySubmission(owner, batch, content string) ledger.Detai
 		f.t.Fatal(err)
 	}
 	defer w.Close()
-	s := ledger.Submission{ID: id.New(), CurrentRevisionID: id.New(), Scope: "WHOLE", Kind: w.Actor.Kind, State: "ACTIVE", Version: 1,
+	s := ledger.Submission{ID: id.New(), CurrentRevisionID: id.New(), Scope: "WHOLE", BatchNoSource: "LEGACY", Kind: w.Actor.Kind, State: "ACTIVE", Version: 1,
 		CreatedBy: owner, CreatedAt: w.Time, LastSavedBy: owner, LastSavedAt: w.Time}
 	if batch != "" {
 		s.BatchNo, s.Scope = &batch, "SPLIT"
@@ -179,13 +180,13 @@ func TestFormRegistrationAdmissionAndPermissions(t *testing.T) {
 		}
 	}
 	for _, body := range []string{
-		fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"1","sample_type_id":"sample-type-06","content":{}}`, normal.ID),
-		fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"1","content":{"shared_form_no":"qs-001"}}`, normal.ID),
-		fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"1","content":{"sample_side":"L"}}`, normal.ID),
+		fmt.Sprintf(`{"operation_group_id":%q,"sample_type_id":"sample-type-06","content":{}}`, normal.ID),
+		fmt.Sprintf(`{"operation_group_id":%q,"content":{"shared_form_no":"qs-001"}}`, normal.ID),
+		fmt.Sprintf(`{"operation_group_id":%q,"content":{"sample_side":"L"}}`, normal.ID),
 	} {
 		requireReason(t, f.call("POST", "/submissions", body, 422), "form_registration_mismatch")
 	}
-	requireReason(t, f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"batch_no":"1","content":{"sample_type_id":"sample-type-06"}}]}`, normal.ID), 422), "form_registration_mismatch")
+	requireReason(t, f.call("POST", "/submissions/batch", fmt.Sprintf(`{"items":[{"operation_group_id":%q,"content":{"sample_type_id":"sample-type-06"}}]}`, normal.ID), 422), "form_registration_mismatch")
 	var sampled ledger.Detail
 	decode(t, f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{"sample_identity":%q}}`, sampling.ID, drawing05), f.sampling, "sampled", 201).Data, &sampled)
 	if sampled.Lot == nil || sampled.Lot.ID != lot.ID || *sampled.Revision.Content.SampleTypeID != sample05 {
@@ -215,8 +216,8 @@ func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T)
 	op := f.op("A")
 	normal := f.group(lot.ID, op, f.token)
 	sampling := f.group(lot.ID, op, f.sampling)
-	cancelled := f.save(normal.ID, "cancelled", `{"paper_inspected_date":"2026-11-05"}`)
-	tested := f.save(normal.ID, "active", record)
+	cancelled := f.save(normal.ID, `{"paper_inspected_date":"2026-11-05"}`)
+	tested := f.save(normal.ID, record)
 	var sampled ledger.Detail
 	decode(t, f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{"paper_inspected_date":"2026-11-05","counts":{"total_qty":20,"qualified_qty":18}}}`, sampling.ID), f.sampling, "sampled", 201).Data, &sampled)
 	f.call("POST", "/submissions/"+cancelled.Submission.ID+"/cancel", `{"expected_version":1,"reason":"作废"}`, 200)
@@ -287,7 +288,7 @@ func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T)
 	}
 	var groups struct{ Items []ledger.GroupDetail }
 	decode(t, f.call("GET", "/product-lots/"+lot.ID+"/operation-groups?inspection_kind=NORMAL", "", 200).Data, &groups)
-	if len(groups.Items) != 1 || groups.Items[0] != progress {
+	if len(groups.Items) != 1 || !reflect.DeepEqual(groups.Items[0], progress) {
 		t.Fatal("group listing and detail disagree on progress", groups, progress)
 	}
 	var summary ledger.SummaryResult
@@ -375,8 +376,8 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 	sampling := f.group(lot.ID, a, f.sampling)
 	registrationPath := "/form-registrations/" + lot.ID
 	f.call("PATCH", registrationPath, `{"expected_version":1,"reason":"更新空组的初始批量","initial_qty":100}`, 200)
-	item := func(group, batch string, total, qualified int) string {
-		return fmt.Sprintf(`{"operation_group_id":%q,"batch_no":%q,"content":{"counts":{"total_qty":%d,"qualified_qty":%d}}}`, group, batch, total, qualified)
+	item := func(group string, total, qualified int) string {
+		return fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":%d,"qualified_qty":%d}}}`, group, total, qualified)
 	}
 	batch := func(first, second string) string { return `{"items":[` + first + `,` + second + `]}` }
 	counts := func() []int {
@@ -393,8 +394,8 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 	}
 	before := counts()
 	const batchPath = "/api/v2/submissions/batch"
-	first := item(normal.ID, "one", 60, 45)
-	result := f.request("POST", batchPath, batch(first, item(normal.ID, "two", 41, 30)), f.token, "batch-qty", 422)
+	first := item(normal.ID, 60, 45)
+	result := f.request("POST", batchPath, batch(first, item(normal.ID, 41, 30)), f.token, "batch-qty", 422)
 	requireReason(t, result, "total_qty_exceeds_initial_qty")
 	if result.Details["index"] != float64(1) || result.Details["operation_id"] != a || result.Details["operation_group_id"] != normal.ID || result.Details["total_qty"] != float64(101) || result.Details["initial_qty"] != float64(100) || !strings.Contains(result.Message, normal.OperationLabel) {
 		t.Fatal("batch limit did not report the pending cumulative quantity and operation", result)
@@ -406,11 +407,11 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 	}
 	var group ledger.GroupDetail
 	decode(t, f.call("GET", "/operation-groups/"+normal.ID, "", 200).Data, &group)
-	if group.Group.Version != 1 || group.Group.Mode != "EMPTY" {
+	if group.Group.Version != 1 || group.Progress.Registered != 0 {
 		t.Fatal("failed batch changed group", group)
 	}
-	pending := f.save(normal.ID, "unknown", `{}`)
-	okBody := batch(first, item(normal.ID, "two", 40, 30))
+	pending := f.save(normal.ID, `{}`)
+	okBody := batch(first, item(normal.ID, 40, 30))
 	ok := f.request("POST", batchPath, okBody, f.token, "batch-qty", 201)
 	savedCounts := counts()
 	if replay := f.request("POST", batchPath, okBody, f.token, "batch-qty", 201); !replay.Replay || !bytes.Equal(ok.Data, replay.Data) || !slices.Equal(savedCounts, counts()) {
@@ -418,12 +419,12 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 	}
 	var saved struct{ Items []ledger.Detail }
 	decode(t, ok.Data, &saved)
-	if len(saved.Items) != 2 || !saved.Items[0].Lot.InitialQtyLocked || *saved.Items[0].Submission.BatchNo != "one" {
+	if len(saved.Items) != 2 || !saved.Items[0].Lot.InitialQtyLocked || *saved.Items[0].Submission.BatchNo != "2" || *saved.Items[1].Submission.BatchNo != "3" {
 		t.Fatal("batch result did not follow input order or lock", saved)
 	}
-	requireReason(t, f.call("POST", "/submissions", item(normal.ID, "three", 1, 0), 422), "total_qty_exceeds_initial_qty")
-	f.request("POST", "/api/v2/submissions", item(sampling.ID, "sample-1", 30, 28), f.sampling, "sample-30", 201)
-	f.request("POST", "/api/v2/submissions", item(sampling.ID, "sample-2", 71, 60), f.sampling, "sample-71", 201)
+	requireReason(t, f.call("POST", "/submissions", item(normal.ID, 1, 0), 422), "total_qty_exceeds_initial_qty")
+	f.request("POST", "/api/v2/submissions", item(sampling.ID, 30, 28), f.sampling, "sample-30", 201)
+	f.request("POST", "/api/v2/submissions", item(sampling.ID, 71, 60), f.sampling, "sample-71", 201)
 	legacy := f.legacySubmission(f.uid, "legacy", `{"counts":{"total_qty":1}}`)
 	legacyPath := "/submissions/" + legacy.Submission.ID
 	requireReason(t, f.call("PATCH", legacyPath, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, normal.ID), 422), "total_qty_exceeds_initial_qty")
@@ -439,9 +440,9 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 	if group.Group.CloseKind != "AUTO" {
 		t.Fatal("filling the final unknown quantity did not close the group", group)
 	}
-	requireReason(t, f.call("POST", "/submissions", item(next.ID, "next", 76, 75), 422), "total_qty_exceeds_previous_operation_qualified_qty")
+	requireReason(t, f.call("POST", "/submissions", item(next.ID, 76, 75), 422), "total_qty_exceeds_previous_operation_qualified_qty")
 	var nextRecord ledger.Detail
-	decode(t, f.call("POST", "/submissions", item(next.ID, "next", 75, 75), 201).Data, &nextRecord)
+	decode(t, f.call("POST", "/submissions", item(next.ID, 75, 75), 201).Data, &nextRecord)
 	upstreamCancel := "/submissions/" + saved.Items[0].Submission.ID + "/cancel"
 	requireReason(t, f.call("POST", upstreamCancel, `{"expected_version":1,"reason":"释放累计量"}`, 422), "total_qty_exceeds_previous_operation_qualified_qty")
 	f.call("POST", "/submissions/"+nextRecord.Submission.ID+"/cancel", `{"expected_version":1,"reason":"后序先撤销"}`, 200)
@@ -450,7 +451,7 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 
 	zero := f.register("QS-ZERO", sample05, 0)
 	zeroGroup := f.group(zero.ID, a, f.token)
-	unknown := f.save(zeroGroup.ID, "", `{}`)
+	unknown := f.save(zeroGroup.ID, `{}`)
 	if !unknown.Lot.InitialQtyLocked || unknown.Revision.Content.Counts.Total != nil {
 		t.Fatal("first unknown quantity did not lock", unknown)
 	}
@@ -462,9 +463,9 @@ func TestInitialQuantityLimitsAndAtomicRollback(t *testing.T) {
 
 	maximum := f.register("QS-MAX", sample05, ledger.MaxQuantity)
 	maxGroup := f.group(maximum.ID, a, f.token)
-	f.save(maxGroup.ID, "pending", `{}`)
-	f.save(maxGroup.ID, "limit", fmt.Sprintf(`{"counts":{"total_qty":%d}}`, ledger.MaxQuantity))
-	limit := f.call("POST", "/submissions", item(maxGroup.ID, "overflow", 1, 0), 422)
+	f.save(maxGroup.ID, `{}`)
+	f.save(maxGroup.ID, fmt.Sprintf(`{"counts":{"total_qty":%d}}`, ledger.MaxQuantity))
+	limit := f.call("POST", "/submissions", item(maxGroup.ID, 1, 0), 422)
 	requireReason(t, limit, "total_qty_exceeds_initial_qty")
 	if limit.Details["total_qty"] != float64(ledger.MaxQuantity+1) {
 		t.Fatal("sum crossing the safe integer limit lacks cumulative detail", limit)
@@ -502,8 +503,8 @@ func TestFormRegistrationConcurrentWriters(t *testing.T) {
 	g := f.group(lot.ID, op, f.token)
 	const submissions = "/api/v2/submissions"
 	qty := race(
-		write{"POST", submissions, fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"one","content":{"counts":{"total_qty":60}}}`, g.ID), f.token, "qty-1"},
-		write{"POST", submissions, fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"two","content":{"counts":{"total_qty":41}}}`, g.ID), f.token, "qty-2"},
+		write{"POST", submissions, fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":60}}}`, g.ID), f.token, "qty-1"},
+		write{"POST", submissions, fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":41}}}`, g.ID), f.token, "qty-2"},
 	)
 	slices.Sort(qty)
 	if !slices.Equal(qty, []int{201, 422}) {
