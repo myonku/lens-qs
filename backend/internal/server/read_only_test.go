@@ -13,7 +13,7 @@ func TestReadOnlySubmissionPermissions(t *testing.T) {
 	op := f.op("A")
 	lot := f.lot()
 	group := f.group(lot.ID, op, f.token)
-	created := f.save(group.ID, "batch-1", "{}")
+	created := f.save(group.ID, "{}")
 
 	var staff, admin users.User
 	decode(t, f.call("POST", "/users", fmt.Sprintf(`{"username":"staff","password":"staff-password","operation_ids":[%q]}`, op), 201).Data, &staff)
@@ -41,7 +41,7 @@ func TestReadOnlySubmissionPermissions(t *testing.T) {
 	}
 
 	token := login(staff.Username, false)
-	newBatch := fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"batch-2","content":{}}`, group.ID)
+	newBatch := fmt.Sprintf(`{"operation_group_id":%q,"content":{}}`, group.ID)
 	f.request("POST", "/api/v2/submissions", newBatch, token, "staff-save", 201)
 	draft := f.legacySubmission(staff.ID, "legacy", `{}`)
 	f.request("PATCH", "/api/v2/users/"+staff.ID, `{"is_read_only":true}`, token, "", 403)

@@ -122,10 +122,10 @@ func TestPassRateTargetsByInspectionKind(t *testing.T) {
 	g5, g6 := f.group(first.ID, opA, f.token), f.group(second.ID, opA, f.token)
 	gOther := f.group(first.ID, opB, f.token)
 	gSample := f.group(first.ID, opA, f.sampling)
-	f.save(g5.ID, "05", `{"counts":{"total_qty":10,"qualified_qty":9}}`)
-	f.save(g6.ID, "06", `{"counts":{"total_qty":100,"qualified_qty":80}}`)
-	f.save(gOther.ID, "0", `{"counts":{"total_qty":0,"qualified_qty":0}}`)
-	ignored := f.save(g5.ID, "cancelled", `{"counts":{"total_qty":22,"qualified_qty":0}}`)
+	f.save(g5.ID, `{"counts":{"total_qty":10,"qualified_qty":9}}`)
+	f.save(g6.ID, `{"counts":{"total_qty":100,"qualified_qty":80}}`)
+	f.save(gOther.ID, `{"counts":{"total_qty":0,"qualified_qty":0}}`)
+	ignored := f.save(g5.ID, `{"counts":{"total_qty":22,"qualified_qty":0}}`)
 	f.call("POST", "/submissions/"+ignored.Submission.ID+"/cancel", `{"expected_version":1,"reason":"样本取消"}`, 200)
 	f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":40,"qualified_qty":30}}}`, gSample.ID), f.sampling, "sampled-result", 201)
 	current := get("NORMAL")
@@ -140,7 +140,7 @@ func TestPassRateTargetsByInspectionKind(t *testing.T) {
 	if s := get("SAMPLING"); len(s) != 1 || s[sampling.ID].Actual.Rate == nil || *s[sampling.ID].Actual.Rate != 75 {
 		t.Fatal("sampling did not partition targets and records", s)
 	}
-	pending := f.save(g5.ID, "unknown", `{}`)
+	pending := f.save(g5.ID, `{}`)
 	assertReason(get("NORMAL")[combined.ID].Actual, "incomplete_denominator")
 	path := "/submissions/" + pending.Submission.ID
 	f.call("PATCH", path, `{"expected_version":1,"patch":{"counts":{"total_qty":0}}}`, 200)

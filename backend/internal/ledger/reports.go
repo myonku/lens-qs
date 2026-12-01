@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/myonku/lens-qs-api/internal/middleware"
 	"github.com/myonku/lens-qs-api/internal/pkg/httpx"
 	"github.com/myonku/lens-qs-api/internal/store"
 )
@@ -405,9 +406,14 @@ func (h HTTP) audit(c *gin.Context) {
 		httpx.Fail(c, e)
 		return
 	}
-	entities := map[string]bool{"product_lot": true, "operation_group": true, "submission": true, "pass_rate_target": true, "user": true, "dict_item": true, "sample_cache": true, "auth": true}
+	entities := map[string]bool{"product_lot": true, "operation_group": true, "submission": true, "pass_rate_target": true, "person_candidate": true, "user": true, "dict_item": true, "sample_cache": true, "auth": true}
 	if c.Request.URL.Query().Has("entity") && !entities[c.Query("entity")] {
 		httpx.Fail(c, httpx.BadRequest("非法 entity"))
+		return
+	}
+	admin := middleware.IsAdmin(c)
+	if !admin && c.Query("entity") == "person_candidate" {
+		httpx.Fail(c, httpx.Forbidden("仅管理员可查看人员候选审计"))
 		return
 	}
 	v := cloneValues(c.Request.URL.Query())
@@ -418,6 +424,9 @@ func (h HTTP) audit(c *gin.Context) {
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
 		where := " WHERE 1=1"
+		if !admin {
+			where += " AND entity<>'person_candidate'"
+		}
 		args := []any{}
 		for _, key := range []string{"entity", "entity_id", "actor_id"} {
 			if v.Has(key) {

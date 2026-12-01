@@ -47,7 +47,7 @@ Cookie 默认 sid、HttpOnly、Path=/、SameSite=Lax，HTTPS 使用 Secure；也
 
 ### 1.3 写入幂等与并发
 
-生产批、工序组、检验单的所有写请求必须携带 `X-Idempotency-Key`，由调用方生成非空唯一字符串；不接受 client_request_id 正文别名。作用域为系统用户，默认成功结果保留24h。同用户键不能用于另一方法、路径或请求体。
+生产批、工序组、检验单、合格率目标和人员候选的写请求携带调用方生成的非空 `X-Idempotency-Key`。作用域为系统用户，默认成功结果保留 24 小时。每个键仅用于同一方法、实际路径和原始请求体。
 
 指纹绑定方法、实际路径、原始 UTF-8 正文和当前账户类型。同键同指纹回放首次成功 HTTP/正文并返回 `X-Idempotent-Replay: true`；同键不同请求409 idempotency_key_reused。并发原键等待后回放或返回409 request_in_progress；503/断线可原键原文重试。非2xx不缓存成功结果，修改请求内容使用新键。
 
@@ -77,13 +77,15 @@ quantity 最大9007199254740991，单值和聚合必须精确；聚合超出该�
 | reason                                       | HTTP | 含义/关键 details                                 |
 | -------------------------------------------- | ---- | ------------------------------------------------- |
 | inspection_kind_forbidden                    | 403  | 目标类型与当前账户不同；expected_kind/target_kind |
-| admin_required                               | 403  | 登记与目标配置须由管理员维护                      |
+| batch_no_read_only                           | 400  | 写请求携带了只读 `batch_no`，返回 path |
+| admin_required                               | 403  | 登记、目标和候选配置须由管理员维护 |
 | read_only                                    | 403  | 当前账户的填报只读标记已启用                      |
 | product_lot_exists                           | 409  | 登记表单号冲突，返回 product_lot_id 与 shared_form_no |
 | initial_qty_locked                           | 409  | 初始数量已锁定，返回 product_lot_id 与 initial_qty |
 | pass_rate_target_exists                      | 409  | 同工序同类型已配置相同成员集合，返回 target_id     |
 | operation_group_exists                       | 409  | operation_group_id                                |
-| previous_operation_required                  | 409  | 正常检验须先建立或填报紧邻前序，返回前序工序 ID、名称及已有组 ID |
+| previous_operation_required                  | 409  | 正常检验须先建立或填报该批路线规定的前序，返回前序工序 ID、名称及已有组 ID |
+| normal_route_not_configured                  | 409  | 启用的 ARC 分流目录缺少所需工序 |
 | manual_short_close_requires_predecessor / manual_short_close_not_available | 409 | 手动关闭适用于前序最终合格数确认后的后序少收料 |
 | manual_reopen_requires_manual_close / operation_completion_not_applicable | 409 | 仅手动关闭的正常组可手动开放，抽检按照工序标签填报 |
 | operation_group_closed                       | 409  | operation_group_id                                |
@@ -92,12 +94,14 @@ quantity 最大9007199254740991，单值和聚合必须精确；聚合超出该�
 | submission_cancelled                         | 409  | 取消单不可修改/重复取消                           |
 | idempotency_key_reused / request_in_progress | 409  | 幂等键重用/处理中                                 |
 | invalid_measurement_unit                     | 422  | path；只允许“片”或其固定ID                      |
+| invalid_person_format                       | 422  | 人名须用半角空格分隔，返回 path |
+| operation_outside_normal_route              | 422  | 所选工序未列入该生产批的正常路线 |
 | sampling_loss_forbidden                      | 422  | path；抽检不能填写LOSS                            |
 | form_registration_required                   | 422  | 需要关联已完成登记的生产批或工序组                |
 | form_registration_mismatch                   | 422  | 提交资料与登记不一致，返回 path 与 product_lot_id |
 | invalid_sample_type                          | 422  | 样品类型 ID 须来自完整图纸目录                    |
 | total_qty_exceeds_initial_qty                | 422  | 工序累计总数超过生产批初始数量                    |
-| total_qty_exceeds_previous_operation_qualified_qty | 422 | 正常检验累计总数超过紧邻前序已提交的有效累计合格数 |
+| total_qty_exceeds_previous_operation_qualified_qty | 422 | 正常检验累计总数超过前序已提交的有效合格数，ARC 后两支路按合计校验 |
 | history_unavailable                          | 422  | history_started_at                                |
 | invalid_history_boundary                     | 422  | 非完整事务边界、上界不属于截止视图                |
 
@@ -109,13 +113,13 @@ quantity 最大9007199254740991，单值和聚合必须精确；聚合超出该�
 | -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | User           | id,username,display_name,employee_no,department,operation_id,operation_ids,is_admin,is_read_only,account_type,status,created_at,updated_at                                          |
 | ProductLot     | id,shared_form_no,sample_type_id,sample_type_seq_no,sample_identity,sample_identity_key,sample_raw,sample_project,sample_model,sample_spec,sample_size,sample_side,initial_qty,initial_qty_locked,version,created_by,created_at |
-| OperationGroup | id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,close_kind?,batch_mode,version,created_by,created_at                          |
-| Submission     | id,operation_group_id,batch_no,scope,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at,cancelled_by,cancelled_at,cancel_reason |
+| OperationGroup | id,product_lot_id,operation_id,operation_code,operation_label,inspection_kind,template_version,reporting_state,close_kind?,version,created_by,created_at |
+| Submission     | id,operation_group_id,batch_no,batch_no_source,inspection_kind,state,version,current_revision_id,created_by,created_at,last_saved_by,last_saved_at,cancelled_by,cancelled_at,cancel_reason |
 | Revision       | id,submission_id,revision_no,base_revision_id,template_version,content_schema_version,content,saved_by,saved_actor_name,saved_at,reason                                          |
 
 User 返回兼容字段 `operation_id`、已分配工序列表 `operation_ids` 和布尔字段 `is_read_only`。登录、`/auth/me` 和用户管理接口均返回这些字段。`is_read_only` 为 `false` 时，普通账户按 `operation_ids` 获得填报权限，管理员可跨工序填报。employee_no/department 可空；account_type=NORMAL/SAMPLING，status=active/disabled。密码、密码哈希、token 哈希不返回。department 是用户部门，不能放“片”的计量单位ID。
 
-Submission.state=ACTIVE/CANCELLED；operation_group_id 可空；取消元信息可空；没有 draft/current 两套内容。Revision 在创建时生效且不可原地修改，base_revision_id 首版null。未归组版使用通用 template_version；绑定保存后采用目标组模板，旧版解释不变。
+Submission 的状态为 `ACTIVE` 或 `CANCELLED`。工序组 ID 和取消元信息可空。自动批次号为十进制字符串，来源为 `AUTO`。历史标签的来源为 `LEGACY`，原标签可空或重复。Revision 创建即生效，首版的 `base_revision_id` 为 null。新保存采用当前模板，各历史版按自身模板与字段结构解释。
 
 ### 2.2 Revision.content
 
@@ -203,8 +207,8 @@ issues元素为 `{code,severity,path,message}`，severity固定warning。资料�
   "submission": {
     "id": "sub-a",
     "operation_group_id": "group-a",
-    "batch_no": "a",
-    "scope": "SPLIT",
+    "batch_no": "1",
+    "batch_no_source": "AUTO",
     "inspection_kind": "NORMAL",
     "state": "ACTIVE",
     "version": 1,
@@ -222,8 +226,8 @@ issues元素为 `{code,severity,path,message}`，severity固定warning。资料�
     "submission_id": "sub-a",
     "revision_no": 1,
     "base_revision_id": null,
-    "template_version": "general-2",
-    "content_schema_version": "3",
+    "template_version": "general-3",
+    "content_schema_version": "4",
     "content": {
       "paper_unit_id": null,
       "paper_unit_text": null,
@@ -422,13 +426,23 @@ Drawing为 `{id,seq_no,drawing_no,project_code,model_code,spec_code,size_code,si
 
 `GET /sample/cache?sample_raw=...` 参数必填（可以空串），200返回 `{normalized_key,from_cache,parsed,verified,verified_by,verified_at}`。无缓存为from_cache=false，其余对象/确认值null，不临时创建业务记录。parse可以更新辅助缓存，GET只读。归一化只用于缓存键，不能覆盖原文或生产批身份。
 
+### 4.4 人员候选
+
+`GET /inspection-operations/{operation_id}/person-candidates` 无参数。200 的 `data` 固定含 `paper_submitter`、`paper_inspector`、`paper_machine_operator`、`paper_handover_by` 四个数组，空项为 `[]`。用稳定工序 ID 查询，正常检验与抽检共用候选。每项返回 `{id,operation_id,field,text}`。管理员同时收到冻结项及每项的 `frozen` 布尔值，普通账户只收到可用项。
+
+启用且非只读的管理员可 POST 到同一路径，正文为 `{field,text}`，201 返回候选。相同组合返回原候选及原状态。PATCH 到该路径下的 `/{candidate_id}`，正文为 `{frozen:true}` 或 `{frozen:false}`，200 返回更新后的候选。写请求带幂等键。维护记录操作者、时间和前后值，可按 `entity=person_candidate` 查审计。
+
+同样权限的管理员可向 `/{candidate_id}` 发送 DELETE。请求携带 `X-Idempotency-Key`，正文留空。支持删除启用或冻结的候选，成功返回 200 和删除前的候选。候选不存在或不属于指定工序时返回 404。删除保留已保存的单据文本，并记录 `delete` 审计。以后再次手填并收录同一组合时，会生成新的候选 ID。
+
+候选允许多人。姓名间使用一个或多个半角空格，匹配忽略首尾空格和姓名顺序。首次收录的顺序作为显示顺序，显示文字使用一个半角空格分隔。单据版本保存实际文本。省略、null 或仅含半角空格表示未填。制表符、换行和全角空格等其他空白返回 422 `invalid_person_format`，`details.path` 指向 `text`、`content.<字段>` 或 `patch.<字段>`。格式校验适用于新单和实际变更的人员字段。候选可由手填组合自动收录，冻结的组合仍可手填并保持冻结。
+
 ## 5. 字段目录与模板
 
-`GET /form-fields` 默认返回字段结构 `3`，传 `schema_version=2` 可查询原字段结构。200 data 为 `{schema_version,fields,surfaces,defect_categories}`。fields每项 `{path,label,type,nullable,read_only,order}`，覆盖身份、纸面、样品、机台、计数、备注、变化及派生字段。数组路径用lines[].defects.prick.concave等，不混淆数据库扁平列名。
+`GET /form-fields` 默认返回字段结构 `4`。传 `schema_version=2` 或 `3` 查询相应历史字段。200 data 为 `{schema_version,fields,surfaces,defect_categories}`，fields 每项为 `{path,label,type,nullable,read_only,order}`。当前目录将 `batch_no` 和 `batch_no_source` 标记为只读，历史结构保留 `scope` 定义。数组用 `lines[].defects.prick.concave` 等字段路径。
 
 surfaces为`{code,label}`数组，固定按concave/convex/both排列，中文名为凹面/凸面/双面；defect_categories 为 37 项 code/label/order，字段结构 `2` 为 35 项，order从1开始，顺序见字段目录。工序字段是身份引用，pass_rate是只读计算值，不能统称117个可写字段。
 
-`GET /form-templates` 无参数，返回 `{items,total}`，每项 `{operation_id,operation_code,operation_label,template_version,schema_version,layout}`，列出启用工序。`GET /form-templates/{operation_id}` 返回单项，工序不存在404；存在但无专用布局使用通用布局。layout含字段分组顺序与完整字段路径，纸面栏目不能从模板遗漏。当前不通过模板强设业务必填，不建立类型不同的两套字段。历史版本取自身template_version解释，不按今天模板改写内容。
+`GET /form-templates` 返回 `{items,total}`，每项为 `{operation_id,operation_code,operation_label,template_version,schema_version,layout}`，列出启用工序。`GET /form-templates/{operation_id}` 返回单项，工序不存在返回 404。默认模板为 `general-3`，旧版可通过 `template_version=general-1` 或 `general-2` 读取。正常检验与抽检共用布局，各修订按自身版本解释。
 
 ## 6. 生产批与工序组
 
@@ -456,15 +470,26 @@ surfaces为`{code,label}`数组，固定按concave/convex/both排列，中文名
 
 具备填报权限的普通账户只能创建和管理所属工序的工序组，也只能在所属工序下新建（含批量）、绑定、更正或取消单据。未归组时，普通账户须已分配启用工序，且只能操作自己创建的记录。工序校验失败返回 403（`details.reason=operation_forbidden`）。具备填报权限的管理员可操作所有工序，仍须满足 `account_type` 对应的 NORMAL 或 SAMPLING 检验类型。
 
-GET可选inspection_kind=NORMAL/SAMPLING/ALL，默认ALL；返回items/total，每项含group及progress。progress为registered_count、active_count、cancelled_count、incomplete_count，统计本组全部单据当前状态；registered含取消，incomplete只计ACTIVE缺项单。没有发布数、草稿数或生产完成数。
+GET 可选 `inspection_kind=NORMAL/SAMPLING/ALL`，默认 ALL。返回 `items/total`，每项含 `group`、`progress` 及适用时的 `completion`。progress 为 `registered_count`、`active_count`、`cancelled_count`、`incomplete_count`。registered 含取消单，incomplete 仅计有效缺项单。
 
-POST 正文为 `{operation_id,inspection_kind?}`，路径中的生产批须已完成登记。`operation_id` 为启用工序 ID，省略类型取当前账户，null 或非法枚举返回 400，相反类型返回 403。201 返回 OperationGroup，初始为 OPEN、EMPTY、version=1。同批同工序同类型已存在时返回 409 `operation_group_exists`。正常检验须先建立启用目录中紧邻前序的组，抽检直接按启用工序创建。
+POST 正文为 `{operation_id,inspection_kind?}`，路径中的生产批须已完成登记。`operation_id` 为启用工序 ID，省略类型取当前账户，null 或非法枚举返回 400，相反类型返回 403。201 返回 OperationGroup，通常从 OPEN 和版本 1 开始，零目标 OQC 可在建组事务中关闭。已存在时返回 409 `operation_group_exists` 和现有组 ID。正常检验须先建立该批路线指定的前序组。ARC 建组后两支路均可独立建组。抽检直接选启用工序。
 
 ### 6.3 GET /operation-groups/、POST /operation-groups//close|reopen
 
-GET 无参数，200 `{group,progress}`。正常检验关闭时返回 `close_kind=AUTO` 或 `MANUAL`。关闭后的正常组拒绝新增及归组，保留已有有效单补填、更正和取消的入口。抽检当前组保持开放。
+GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回 `close_kind=AUTO` 或 `MANUAL`。关闭后的正常组接受已有有效单补填、更正和取消。抽检组保持开放。
 
-`close` 和 `reopen` 的正文为 `{expected_version,reason}`，原因非空。`close` 适用于紧邻前序已关闭、合格量齐全，且本工序有效单据的检验总数全部已知并低于上限的少收料确认。`reopen` 适用于手动关闭的正常组。成功返回 200 `{group,progress}` 并记录前后状态、操作者和原因。组状态、成员、批号及正常检验数量变化推进组版本。
+有数量目标的正常组在 `completion` 返回下列字段。两支路的 `recorded_qty` 和 `pending_total_count` 取两路合计，各组的 `progress` 继续按本组计算。
+
+| 字段 | 含义 |
+| --- | --- |
+| available_qty | 当前可用的累计上限，单位为片 |
+| target_qty | 最终目标，前序结果待定时为 null |
+| recorded_qty | 有效单据当前版已填检验总数之和 |
+| pending_total_count | 表头检验总数待补的有效单数 |
+| linked_operation_id / linked_operation_group_id | 另一支路工序 ID 及已建组 ID，适用时返回 |
+| can_close / can_reopen | 当前状态满足手动少收关闭或开放的业务条件，写入时另校验权限和版本 |
+
+`close` 和 `reopen` 正文为 `{expected_version,reason}`，原因非空。`close` 要求正常后序的最终目标已知，至少一张有效单据，检验总数齐全且累计低于目标。`reopen` 适用于手动关闭的正常组。任一支路发起时用该组版本校验，同步关闭或开放两组。成功返回 200 `{group,progress,completion?}`，联动动作按两组分别记录审计，并在同一事务内推进版本。共同数量进度变化也推进两侧已建组的版本。
 
 ## 7. 检验单新建、保存与取消
 
@@ -472,13 +497,13 @@ GET 无参数，200 `{group,progress}`。正常检验关闭时返回 `close_kind
 
 `content.shift` 为班次，可传任意字符串、空字符串或 null。PATCH 使用 `patch.shift` 更新，省略则保留。查询及历史响应在各版本的 `content` 中返回 `shift`，未填写的旧版本返回 null。查询参数不支持 `shift`。
 
-正文为 `{operation_group_id,inspection_kind?,batch_no?,content}`。`operation_group_id` 必须指向已完成登记的生产批下的工序组。`content` 对象必填，可为 `{}`。类型省略时取账户类型，显式相反类型返回 403。表单号和样品资料由后端继承，提交的相关字段按 6.1 校验。
+正文为 `{operation_group_id,inspection_kind?,content}`。`operation_group_id` 必须指向已完成登记的生产批下的工序组。`content` 对象必填，可为 `{}`。类型省略时取账户类型，显式相反类型返回 403。表单号和样品资料由后端继承，提交的相关字段按 6.1 校验。
 
-`batch_no` 可空、可重复。同组可混用空值与具名批号。省略、`null`、空字符串或仅含空白时，响应为 `batch_no=null`、`scope=WHOLE`。同工序组的每张无批次单以服务端生成的 `submission.id` 区分，独立新建请求各用一个 `X-Idempotency-Key`。更正时通过 `PATCH /submissions/{id}` 指定单据。具名批号去首尾空白，响应 `scope=SPLIT`。`scope` 和 `batch_mode` 为展示摘要。
+服务端按生产批、工序和检验类型组成的组递增分配 `batch_no`，从字符串 `"1"` 开始，编号采用任意精度。唯一性覆盖同组自动号及其取消单。同键重试返回原单据 ID 和编号。单笔、批量任一项和更正只要携带 `batch_no` 就返回 400 `batch_no_read_only`，包括 null 和空字符串。
 
 ```json
 {
-  "operation_group_id":"group-a","batch_no":"a",
+  "operation_group_id":"group-a",
   "content":{
     "machine_no":"M01",
     "paper_unit_text":"片","paper_submitter":"王五","paper_submitted_date":"2026-11-04",
@@ -496,19 +521,21 @@ GET 无参数，200 `{group,progress}`。正常检验关闭时返回 `close_kind
 
 ### 7.2 写入准入
 
-停用工序的既有组接受历史查询。向关闭的正常检验组新增或归组返回 409 `operation_group_closed`。批号相同的独立请求分别生成单据，同键成功重试回放原结果。
+停用工序的既有组接受历史查询。向关闭的正常检验组新增或归组返回 409 `operation_group_closed`。独立新建请求分别使用幂等键。
 
 ### 7.2.1 工序累计数量校验
 
-正常检验按启用工序的 `sort_no`、`code` 顺序逐道填报，排除兼容工序 `GENERAL`。累计取有效当前版本的已知 `counts.total_qty`。首道目标及各工序的绝对上限为 `initial_qty`，超出返回 422 `total_qty_exceeds_initial_qty`。
+正常检验读取生产批的路线。迁移前已有正常组的批继续用原路线，包含已建空组的批。登记批或仅有抽检组的批在首次建正常组时采用当前路线。累计取有效当前版本的已知 `counts.total_qty`。首道目标及各道绝对上限为 `initial_qty`，超出返回 422 `total_qty_exceeds_initial_qty`。
 
-后续工序在紧邻前序有有效单据后可开始填报，累计上限同时受前序已提交的有效合格数约束。未知合格数或超过本单已填检验总数的合格数暂时不计入可用量。超限返回 422 `total_qty_exceeds_previous_operation_qualified_qty`，含本组 ID、前序组 ID 和名称，以及申请写入后的 `total_qty` 和 `previous_operation_qualified_qty`。
+普通后序在路线前序有有效单据后，可在已提交合格量内先填。未知合格数或超过本单已填总数的合格数暂不计入。超出前序可用合格量返回 422 `total_qty_exceeds_previous_operation_qualified_qty`，附带组 ID、前序组 ID 和名称，以及本次校验使用的 `total_qty` 和 `previous_operation_qualified_qty`。
 
-本组存在有效单且检验总数全部已知，达到最终目标时自动关闭。首道目标来自登记，后序的最终目标在前序关闭且合格数齐全时确定。更正或取消会重算相关工序，导致后序超限时整体回滚。抽检独立记录和统计，初始数量、前序产出及工序关闭均不参与抽检准入。
+当前路线在 ARC 镀膜后并行设置 DMC+CNC+LOGO 和量测，两路共用 ARC 的可用合格量及初始量上限。ARC 最终产出已确定、两路有效单表头总数齐全且合计到达目标时，两组同事务关闭，必要时补建零量空组。OQC 只取 DMC+CNC+LOGO 的可用合格量。两支路关闭且合并工序合格数齐全后，OQC 获得最终目标。全部走量测时目标为零，OQC 可跳过建组，已建空组可自动关闭。
+
+数量更正、取消和组状态操作会重算受影响的工序。后序超限时整次操作回滚。原自动关闭条件失效时重新开放相关组。抽检按工序标签独立保存和统计，适用独立发号和人员候选规则。
 
 ### 7.3 PATCH /submissions/
 
-正文为 `{expected_version,patch,reason?,operation_group_id?,batch_no?}`。`patch` 是内容补丁。归组或单独更正 `batch_no` 可省略内容补丁。`reason` 可空，记录本次更正说明。
+正文为 `{expected_version,patch,reason?,operation_group_id?}`。`patch` 是内容补丁，仅归组时可省略。`reason` 可空，记录本次更正说明。
 
 ```json
 {"expected_version":1,"patch":{"counts":{"qualified_qty":380,"defect_qty":20},"remark":"核对纸单后更正"},"reason":"纠正计数"}
@@ -516,19 +543,19 @@ GET 无参数，200 `{group,progress}`。正常检验关闭时返回 `close_kind
 
 200返回Detail，单据version+1、新内容revision_no+1/current_revision_id更新，保存立即生效。未提字段保持，旧内容可查；不存在修订草稿和publish动作。
 
-既有未归组单经核对后可传非空 `operation_group_id` 绑定，可同时传 `batch_no`，省略保持原批号，null 清除批号。后端检查目标登记、提交的表单号及样品信息、工序权限与启用状态，并对正常检验执行关组和数量规则。成功绑定与补填产生同一个内容版本并开始统计，失败则保留原归属和原内容版本。
+既有未归组单经核对后可传非空 `operation_group_id` 绑定。后端检查目标登记、归组权限及工序状态，并对正常检验执行数量校验。成功绑定与补填产生同一个内容版本并开始统计，原批号及其来源随单据保留。
 
-已归组单据通过顶层 `batch_no` 更正或清空标签。顶层 `operation_group_id` 返回 400 `immutable_identity`。检验类型随单据身份固定。关闭的正常组仍可更正已有有效单，取消单返回 409 `submission_cancelled`。
+已归组单据固定归属、检验类型和批次号。已归组时传顶层 `operation_group_id` 返回 400 `immutable_identity`。关闭的正常组仍可更正已有有效单，取消单返回 409 `submission_cancelled`。
 
 ### 7.4 POST /submissions//cancel
 
 正文 `{expected_version,reason}`，reason非空白。200返回取消后的Detail；单据version+1，content/revision_no不变，state=CANCELLED，设置取消证据并退出当前统计。正常检验按新累计重新校验受影响的工序。
 
-最后一单取消后 `batch_mode=EMPTY`。正常工序是否重开由数量规则决定。原键重试回放，新键重复取消返回 409 `submission_cancelled`。
+取消后的编号作废，计数继续递增。正常工序按数量规则重算。原键重试回放，新键重复取消返回 409 `submission_cancelled`。
 
 ### 7.5 POST /submissions/batch
 
-正文 `{items:[<7.1请求>,...]}`，1–100项；仅批量新建，不混合修改/取消。201 `{items:[Detail,...]}`，按输入顺序。任一项失败顶层返回该 HTTP 状态与错误码，`details.index` 为零起始位置。单据、内容、数量锁、工序状态、审计和成功缓存全部回滚。
+正文为 `{items:[<7.1请求>,...]}`，接受 1–100 项新建。201 返回 `{items:[Detail,...]}`，编号与结果按输入顺序。同一项的协议或业务校验失败时返回该 HTTP 状态与错误码，`details.index` 为零起始位置。单据、编号计数、候选、登记锁、工序状态、审计和成功缓存全部回滚。
 
 ### 7.6 GET /submissions、GET /submissions/
 
@@ -540,8 +567,8 @@ GET列表分页，返回每单一个Detail；取消单保留最后版。支持�
 | shared_form_no,sample_type_id,sample_identity                                        | 当前登记的表单号、类型 ID、图纸原文精确匹配                |
 | inspection_kind                                                                     | NORMAL/SAMPLING/ALL，默认ALL                               |
 | state                                                                               | ACTIVE/CANCELLED，默认两者均列                             |
-| scope                                                                               | WHOLE/SPLIT                                                |
-| batch_no                                                                            | 精确具名批号；整批使用scope=WHOLE                          |
+| batch_no                                                                            | 精确批次号字符串，支持旧标签 |
+| batch_no_source                                                                     | AUTO / LEGACY，区分同名旧标签和自动号 |
 | machine_no,paper_inspector,paper_submitter,paper_machine_operator,paper_handover_by | 文字精确                                                   |
 | paper_unit_text                                                                     | 仅片；其他值422                                            |
 | sample_raw,sample_project,sample_model,sample_spec,sample_size,sample_side           | 当前样品原文和结构化值精确匹配                             |
@@ -559,7 +586,7 @@ data除分页字段外含unknown_day_count，指满足其他非时间条件但�
 
 筛选、排序及分页参数同 `GET /submissions`。省略 `all` 或传 `all=false` 时导出指定页。传 `all=true` 时保留筛选和排序，忽略 `page` 和 `page_size`，导出全部匹配单据。`-all` 是同义参数，不能与 `all` 同时传入。只传参数名（如 `?-all`）等同于 `true`。200 直接返回 XLSX 附件 `submissions.xlsx`。
 
-按工序分工作表，未归组记录单独放在“未归组”。每个工作表第 1–2 行为汇总表头和总计，第 3 行留空，第 4 行为明细表头，第 5 行起每条匹配单据占一行。表头依次为表单号、样品型号、检验批次、检验时间、检验总数、合格品、不合格品、各不良项目和备注。备注取当前版本的单据备注 `content.remark`，缺失时留空，总计行的备注也留空。表头和数据行分别使用深绿和浅绿底色，内容居中。无匹配数据时返回“无匹配数据”工作表。
+按工序分工作表，未归组记录单独放在“未归组”。第 1–2 行为汇总表头和总计，第 3 行留空，第 4 行为明细表头，第 5 行起每条匹配单据占一行。表头依次为表单号、样品型号、检验批次、检验时间、检验总数、合格品、不合格品、各不良项目、批次号来源和备注。编号按文本写入，来源为“自动”或“历史”。备注取当前版本的 `content.remark`，缺失时留空，总计行的来源及备注留空。表头和数据行使用深绿和浅绿底色，内容居中。无匹配数据时返回“无匹配数据”工作表。
 
 样品型号取生产批的完整样品型号，缺失时取单据的样品原文。检验时间按单据录入精度显示，日期为 `YYYY-MM-DD`，时点为 UTC 秒精度，未录入时留空，总计行填 `-`。检验总数、合格品、不合格品取单据表头计数，缺失时留空。37 个不良项目各占一列，包含 `CNC缺陷` 和 `DMC`。每列合计凹面、凸面和双面已录入的数量，未知留空，明确填入的零显示为 0。`DMC+CNC+LOGO` 使用独立工作表。总计和明细使用同一批导出数据。
 
@@ -597,7 +624,7 @@ pass_rate为百分数两位小数；不能计算时null，reason按以下优先�
 
 维度目录无参数，返回 `{dimensions:[{code,label,source},...]}`。summary的group_by可省略（只总计），或逗号分隔维度，重复维度/非法维度400并附supported。可使用page/page_size对分组分页，total_groups为全部分组数；统计total不受分组分页影响。
 
-支持 `product_lot_id`、`shared_form_no`、`sample_type_id`、`sample_identity`、`operation_id`、`inspection_kind`、`batch_no`、`scope`、`machine_no`、`paper_unit_text`、`paper_inspector`、`paper_submitter`、`paper_machine_operator`、`paper_handover_by`、`sample_project`、`sample_model`、`sample_spec`、`sample_size`、`sample_side`、`sample_raw`、`created_by`、`last_saved_by`、`inspection_day`、`inspection_month`。表单号与样品信息按当前登记筛选和分组，计数与其他纸面内容取有效单据当前版。
+支持 `product_lot_id`、`shared_form_no`、`sample_type_id`、`sample_identity`、`operation_id`、`inspection_kind`、`batch_no`、`batch_no_source`、`machine_no`、`paper_unit_text`、`paper_inspector`、`paper_submitter`、`paper_machine_operator`、`paper_handover_by`、`sample_project`、`sample_model`、`sample_spec`、`sample_size`、`sample_side`、`sample_raw`、`created_by`、`last_saved_by`、`inspection_day`、`inspection_month`。表单号与样品信息按当前登记筛选和分组，计数与其他纸面内容取有效单据当前版。
 
 分组单元为 `{key,submission_count,counts,pass_rate,pass_rate_reason}`。key为维度值对象，未知值null，不能用“(未填)”替代真实值或用竖线拼接键。NORMAL/SAMPLING单类型data：
 
@@ -677,6 +704,8 @@ summary为整个筛选范围的有效结果，不限当前页，含按product_lo
 
 `GET /audit-logs` 登录可读，支持分页及 `entity`、`entity_id`、`actor_id`、`from`、`to` 筛选，日期按系统时点 `[from,to)` 计算。可查询 `product_lot`、`operation_group`、`submission`、`pass_rate_target`、`user`、`dict_item`、`sample_cache`、`auth`。响应含 `items`、`total`、`page`、`page_size`，每项为 `{event_id,transaction_id,actor_id,actor_name,action,entity,entity_id,before,after,reason,created_at}`，按 `event_id` 倒序。登记的 `create`、`update` 和 `lock_initial_qty` 事件以生产批 ID 查询。登记和目标维护均独立于单据的 `content_saved`，业务历史的事件上界采用可回放事务的末事件。
 
+管理员可按 `person_candidate` 查询收录、冻结和恢复。两支路联动动作的两条工序组状态事件共享 `transaction_id`。旧事件的 `before` 和 `after` 保留当时的结构。
+
 `GET /healthz` 无包装返回 `{status:"ok",time:<UTC时点>}`；依赖不可用时503返回status=unavailable。`GET /` 无包装返回name/version，版本信息不表示文档功能已全部通过验收。
 
 ## 11. 低优先级计划能力
@@ -687,7 +716,7 @@ summary为整个筛选范围的有效结果，不限当前页，含按product_lo
 
 1. 登录，读取账户固定填报类型；需要时获取字段目录、工序、固定计量单位和模板。
 2. 管理员从完整图纸目录选择类型并登记表单号和初始数量。填报用户从公共登记列表选择生产批，再选建当前检验类型的工序组。
-3. 明确新建单据或按单ID PATCH，写请求带幂等键；已有对象动作带expected_version。
-4. 保存成功立即以当前版统计，资料缺项按提示补填；不再调用发布接口。
-5. 正常工序自动完成。需要时按数量规则更正或取消错误单据，少收料的后序组可填写原因手动关闭。相关动作留痕。
+3. 按稳定工序 ID 一次读取四项人员候选，填报时可选择候选或手填。新建单据提交可写字段，保存后显示响应中的批次号。更正用单据 ID、`expected_version` 和写入幂等键。
+4. 保存成功立即以当前版统计，按返回的缺项补填资料。
+5. 使用组详情的 `completion` 展示可用量、最终目标与可选的关联支路。共同少收时对任一支路提交组版本和原因，并刷新两组及 OQC 的状态。
 6. 查询统计时区分 null 和 0，按检验类型查询工序目标与组合实际值。复验历史报告时保留 `as_of` 和 `through_event_id`。

@@ -11,5 +11,6 @@ DMC打码,DMC打码,90,false
 CNC裁型,CNC裁型,100,false
 Logo打标,Logo打标,110,false
 DMC+CNC+LOGO,DMC+CNC+LOGO,90,true
+量测,量测,115,true
 二次清洗,二次清洗,120,false
 OQC+包装,OQC+包装,130,true

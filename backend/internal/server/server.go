@@ -56,6 +56,8 @@ func Build(d Deps) *gin.Engine {
 		switch c.FullPath() {
 		case "/api/v2/form-fields":
 			allowed = []string{"schema_version"}
+		case "/api/v2/form-templates", "/api/v2/form-templates/:id":
+			allowed = []string{"template_version"}
 		case "/api/v2/users":
 			if c.Request.Method == "GET" {
 				allowed = []string{"page", "page_size", "keyword"}
@@ -108,7 +110,7 @@ func Build(d Deps) *gin.Engine {
 			return
 		}
 		version := c.DefaultQuery("schema_version", formfields.CurrentSchemaVersion)
-		if version != formfields.CurrentSchemaVersion && version != formfields.LegacySchemaVersion {
+		if !formfields.SupportsSchema(version) {
 			httpx.Fail(c, httpx.BadRequest("非法 schema_version"))
 			return
 		}
@@ -141,11 +143,16 @@ func Build(d Deps) *gin.Engine {
 		}{catalog, surfaces, defects})
 	})
 	templates := func(c *gin.Context) {
-		if e := httpx.Query(c); e != nil {
+		if e := httpx.Query(c, "template_version"); e != nil {
 			httpx.Fail(c, e)
 			return
 		}
-		items, e := store.Templates(c.Request.Context(), d.UserStore.DB(), c.Param("id"))
+		version := c.DefaultQuery("template_version", formfields.CurrentTemplateVersion)
+		if version != formfields.CurrentTemplateVersion && version != formfields.PreviousTemplateVersion && version != formfields.LegacyTemplateVersion {
+			httpx.Fail(c, httpx.BadRequest("非法 template_version"))
+			return
+		}
+		items, e := store.Templates(c.Request.Context(), d.UserStore.DB(), c.Param("id"), version)
 		if e != nil {
 			httpx.Fail(c, e)
 			return

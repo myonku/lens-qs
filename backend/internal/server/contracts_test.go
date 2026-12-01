@@ -18,7 +18,7 @@ func TestG2ClockRollbackAndHistoricalLabels(t *testing.T) {
 	if _, e := f.db.Exec(`UPDATE write_gate SET last_event_time='2030-01-01T00:00:00Z' WHERE id=1`); e != nil {
 		t.Fatal(e)
 	}
-	d := f.save(g.ID, "a", record)
+	d := f.save(g.ID, record)
 	before := f.call("GET", "/reports/product-lots/"+lot.ID, "", 200)
 	var s struct {
 		At      string `json:"as_of"`
@@ -45,7 +45,7 @@ func TestG2NewEndpointMatrix(t *testing.T) {
 	lot := f.lot()
 	op := f.op("A")
 	g := f.group(lot.ID, op, f.token)
-	d := f.save(g.ID, "a", record)
+	d := f.save(g.ID, record)
 	reads := []string{"/product-lots", "/product-lots/" + lot.ID, "/product-lots/" + lot.ID + "/operation-groups", "/operation-groups/" + g.ID, "/submissions", "/submissions/" + d.Submission.ID, "/submissions/" + d.Submission.ID + "/revisions", "/submissions/" + d.Submission.ID + "/revisions/" + d.Revision.ID, "/submissions/" + d.Submission.ID + "/diff?from=" + d.Revision.ID + "&to=" + d.Revision.ID, "/stats/dimensions", "/stats/summary", "/stats/defects", "/stats/quantity-changes", "/stats/workload", "/reports/product-lots/" + lot.ID, "/reports/operations/" + op + "?from=2026-11-05&to=2026-11-05", "/audit-logs", "/dict/drawings", "/sample/cache?sample_raw="}
 	for _, path := range reads {
 		t.Run(path, func(t *testing.T) {
@@ -84,8 +84,8 @@ func TestG2StatsNullPartitionsAndActions(t *testing.T) {
 	op := f.op("A")
 	g := f.group(lot.ID, op, f.token)
 	gs := f.group(lot.ID, op, f.sampling)
-	a := f.save(g.ID, "a", `{"counts":{"total_qty":10,"qualified_qty":11}}`)
-	f.save(g.ID, "b", `{"counts":{"total_qty":100,"qualified_qty":90}}`)
+	a := f.save(g.ID, `{"counts":{"total_qty":10,"qualified_qty":11}}`)
+	f.save(g.ID, `{"counts":{"total_qty":100,"qualified_qty":90}}`)
 	unassigned := f.legacySubmission(f.uid, "a", `{"counts":{"total_qty":999,"qualified_qty":999}}`)
 	var summary struct {
 		Total struct {
@@ -100,7 +100,7 @@ func TestG2StatsNullPartitionsAndActions(t *testing.T) {
 	if summary.Total.Count != 2 || summary.Total.Rate != nil || summary.Total.Reason == nil || *summary.Total.Reason != "incomparable_counts" {
 		t.Fatal(summary)
 	}
-	f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"batch_no":"a","content":{"counts":{"total_qty":20,"qualified_qty":20}}}`, gs.ID), f.sampling, "sample-valid", 201)
+	f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":20,"qualified_qty":20}}}`, gs.ID), f.sampling, "sample-valid", 201)
 	decode(t, f.call("GET", "/stats/summary?inspection_kind=ALL&group_by=operation_id&page_size=1", "", 200).Data, &summary)
 	if len(summary.Groups) != 1 || len(summary.Totals) != 2 {
 		t.Fatal("type partitions lost", summary)
@@ -122,7 +122,7 @@ func TestG2StatsNullPartitionsAndActions(t *testing.T) {
 		t.Fatal(counts)
 	}
 	f.call("POST", "/submissions/"+a.Submission.ID+"/cancel", `{"expected_version":2,"reason":"取消"}`, 200)
-	f.call("PATCH", "/submissions/"+unassigned.Submission.ID, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q,"batch_no":"c"}`, g.ID), 200)
+	f.call("PATCH", "/submissions/"+unassigned.Submission.ID, fmt.Sprintf(`{"expected_version":1,"operation_group_id":%q}`, g.ID), 200)
 	type actions struct {
 		Items []struct {
 			Count    int `json:"save_count"`

@@ -21,7 +21,7 @@ import (
 var filterColumns = map[string]string{
 	"product_lot_id": "g.product_lot_id", "operation_group_id": "s.operation_group_id", "operation_id": "g.operation_id",
 	"shared_form_no": "p.shared_form_no", "sample_type_id": "p.sample_type_id", "sample_identity": "p.sample_identity",
-	"inspection_kind": "s.inspection_kind", "state": "s.state", "scope": "s.scope", "batch_no": "s.batch_no",
+	"inspection_kind": "s.inspection_kind", "state": "s.state", "batch_no": "s.batch_no", "batch_no_source": "s.batch_no_source",
 	"machine_no": "r.machine_no", "paper_inspector": "r.paper_inspector", "paper_submitter": "r.paper_submitter",
 	"paper_machine_operator": "r.paper_machine_operator", "paper_handover_by": "r.paper_handover_by",
 	"sample_raw": sampleSQL("sample_raw"), "sample_project": sampleSQL("sample_project"), "sample_model": sampleSQL("sample_model"),
@@ -85,8 +85,8 @@ func ParseFilter(v url.Values, stats bool) (Filter, error) {
 	if v.Has("state") && v.Get("state") != "ACTIVE" && v.Get("state") != "CANCELLED" {
 		return f, httpx.BadRequest("非法 state")
 	}
-	if v.Has("scope") && v.Get("scope") != "WHOLE" && v.Get("scope") != "SPLIT" {
-		return f, httpx.BadRequest("非法 scope")
+	if v.Has("batch_no_source") && v.Get("batch_no_source") != "AUTO" && v.Get("batch_no_source") != "LEGACY" {
+		return f, httpx.BadRequest("非法 batch_no_source")
 	}
 	if v.Has("paper_unit_text") && v.Get("paper_unit_text") != "片" {
 		return f, invalid("invalid_measurement_unit", "paper_unit_text")
@@ -267,7 +267,7 @@ func details(ctx context.Context, q store.Reader, subs []Submission, at time.Tim
 		if e != nil {
 			return nil, e
 		}
-		if rev.Schema != formfields.LegacySchemaVersion && rev.Schema != formfields.CurrentSchemaVersion {
+		if !formfields.SupportsSchema(rev.Schema) {
 			return nil, fmt.Errorf("unsupported saved schema %s", rev.Schema)
 		}
 		decoded = append(decoded, rev)
@@ -349,8 +349,9 @@ type Progress struct {
 	Incomplete int `json:"incomplete_count"`
 }
 type GroupDetail struct {
-	Group    Group    `json:"group"`
-	Progress Progress `json:"progress"`
+	Group      Group       `json:"group"`
+	Progress   Progress    `json:"progress"`
+	Completion *Completion `json:"completion,omitempty"`
 }
 
 func groupDetail(ctx context.Context, q store.Reader, id string) (GroupDetail, error) {
@@ -365,7 +366,20 @@ func groupDetail(ctx context.Context, q store.Reader, id string) (GroupDetail, e
 		Incomplete int `db:"incomplete"`
 	}
 	e = q.GetContext(ctx, &p, q.Rebind(`SELECT COUNT(*) registered,COALESCE(SUM(CASE WHEN s.state='ACTIVE' THEN 1 ELSE 0 END),0) active,COALESCE(SUM(CASE WHEN s.state='CANCELLED' THEN 1 ELSE 0 END),0) cancelled,COALESCE(SUM(CASE WHEN s.state='ACTIVE' AND `+currentCompletenessSQL+`=0 THEN 1 ELSE 0 END),0) incomplete`+joined+` WHERE s.operation_group_id=?`), id)
-	return GroupDetail{g, Progress{p.Registered, p.Active, p.Cancelled, p.Incomplete}}, e
+	result := GroupDetail{Group: g, Progress: Progress{p.Registered, p.Active, p.Cancelled, p.Incomplete}}
+	if e != nil || g.Kind != "NORMAL" {
+		return result, e
+	}
+	lot, e := getLot(ctx, q, g.LotID)
+	if e != nil {
+		return result, e
+	}
+	route, e := loadNormalRoute(ctx, q, lot)
+	if e != nil {
+		return result, e
+	}
+	result.Completion = route.completion(g)
+	return result, nil
 }
 
 type ListResult struct {

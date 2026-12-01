@@ -28,6 +28,7 @@ type ProductLot struct {
 	SampleSide        *string `db:"sample_side" json:"sample_side"`
 	InitialQty        *int64  `db:"initial_qty" json:"initial_qty"`
 	InitialQtyLocked  bool    `db:"initial_qty_locked" json:"initial_qty_locked"`
+	RouteVersion      int     `db:"normal_route_version" json:"-"`
 	Version           int64   `db:"version" json:"version"`
 	CreatedBy         string  `db:"created_by" json:"created_by"`
 	CreatedAt         string  `db:"created_at" json:"created_at"`
