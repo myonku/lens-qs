@@ -54,6 +54,8 @@ func Build(d Deps) *gin.Engine {
 			}
 		}
 		switch c.FullPath() {
+		case "/api/v2/inspection-operations/:operation_id/person-candidates", "/api/v2/inspection-operations/:operation_id/person-candidates/:candidate_id":
+			allowed = []string{"inspection_kind"}
 		case "/api/v2/form-fields":
 			allowed = []string{"schema_version"}
 		case "/api/v2/form-templates", "/api/v2/form-templates/:id":

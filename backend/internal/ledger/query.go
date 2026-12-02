@@ -144,8 +144,12 @@ func (f Filter) where(ignoreTime bool) (string, []any) {
 			continue
 		}
 		if f.Values.Has(key) {
+			value := f.Values.Get(key)
+			if key == "order_batch_no" && len(value) == 2 && value[0] == '0' && value[1] >= '1' && value[1] <= '9' {
+				value = value[1:]
+			}
 			parts = append(parts, col+"=?")
-			args = append(args, f.Values.Get(key))
+			args = append(args, value)
 		}
 	}
 	if f.Kind != "ALL" {
@@ -284,9 +288,9 @@ func details(ctx context.Context, q store.Reader, subs []Submission, at time.Tim
 	for _, rev := range decoded {
 		versions[rev.ID] = rev
 	}
-	lots := historicalLots
-	if lots == nil {
-		lots, e = lotsByGroup(ctx, q, subs)
+	var placements map[string]*submissionPlacement
+	if historicalLots == nil {
+		placements, e = submissionPlacements(ctx, q, subs)
 		if e != nil {
 			return nil, e
 		}
@@ -296,53 +300,60 @@ func details(ctx context.Context, q store.Reader, subs []Submission, at time.Tim
 		if !ok || rev.SubmissionID != s.ID {
 			return nil, fmt.Errorf("invalid revision ownership")
 		}
-		var lot *ProductLot
+		detail := Detail{Submission: s, Revision: rev}
 		if s.GroupID != nil {
-			lot = lots[*s.GroupID]
-			if lot == nil {
+			if historicalLots != nil {
+				detail.Lot = historicalLots[*s.GroupID]
+			} else if placement := placements[*s.GroupID]; placement != nil {
+				detail.Lot, detail.Group = &placement.ProductLot, &placement.SubmissionGroup
+			}
+			if detail.Lot == nil {
 				return nil, fmt.Errorf("missing product lot for group %s", *s.GroupID)
 			}
-			lot.applyTo(&rev.Content)
+			detail.Lot.applyTo(&detail.Revision.Content)
 		}
-		d, issues, e := Derive(rev.Content, s.GroupID != nil, at)
+		detail.Derived, detail.Issues, e = Derive(detail.Revision.Content, s.GroupID != nil, at)
 		if e != nil {
 			return nil, e
 		}
-		out = append(out, Detail{s, rev, d, issues, lot})
+		out = append(out, detail)
 	}
 	return out, nil
 }
 
-func lotsByGroup(ctx context.Context, q store.Reader, subs []Submission) (map[string]*ProductLot, error) {
-	lots := map[string]*ProductLot{}
+type submissionPlacement struct {
+	ProductLot
+	SubmissionGroup
+}
+
+func submissionPlacements(ctx context.Context, q store.Reader, subs []Submission) (map[string]*submissionPlacement, error) {
+	placements := map[string]*submissionPlacement{}
 	ids := []string{}
 	for _, sub := range subs {
 		if sub.GroupID != nil {
 			id := *sub.GroupID
-			if _, seen := lots[id]; !seen {
+			if _, seen := placements[id]; !seen {
 				ids = append(ids, id)
-				lots[id] = nil
+				placements[id] = nil
 			}
 		}
 	}
 	if len(ids) == 0 {
-		return lots, nil
+		return placements, nil
 	}
-	query, args, err := sqlx.In(`SELECT g.id AS group_id,`+lotColumns+lotTable+` JOIN operation_groups g ON g.product_lot_id=p.id WHERE g.id IN (?)`, ids)
+	query, args, err := sqlx.In(`SELECT g.id AS group_id,g.operation_id,g.operation_code,g.operation_label,g.inspection_kind,g.reporting_state,g.close_kind,`+
+		lotColumns+lotTable+` JOIN operation_groups g ON g.product_lot_id=p.id WHERE g.id IN (?)`, ids)
 	if err != nil {
 		return nil, err
 	}
-	var rows []struct {
-		GroupID string `db:"group_id"`
-		ProductLot
-	}
+	var rows []submissionPlacement
 	if err = q.SelectContext(ctx, &rows, q.Rebind(query), args...); err != nil {
 		return nil, err
 	}
 	for i := range rows {
-		lots[rows[i].GroupID] = &rows[i].ProductLot
+		placements[rows[i].SubmissionGroup.ID] = &rows[i]
 	}
-	return lots, nil
+	return placements, nil
 }
 
 type Progress struct {

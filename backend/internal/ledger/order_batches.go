@@ -13,6 +13,13 @@ type orderBatchInput struct {
 	Reason   *string         `json:"reason"`
 }
 
+func displayOrderBatchNo(number string) string {
+	if len(number) == 1 {
+		return "0" + number
+	}
+	return number
+}
+
 func (h HTTP) createOrderBatch(c *gin.Context) {
 	var in orderBatchInput
 	raw, err := body(c, &in)

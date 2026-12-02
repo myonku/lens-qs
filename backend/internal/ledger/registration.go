@@ -37,6 +37,8 @@ type FormRegistration struct {
 	Version          int64  `db:"version" json:"version"`
 	CreatedBy        string `db:"created_by" json:"created_by"`
 	CreatedAt        string `db:"created_at" json:"created_at"`
+
+	InspectionStatus *formInspectionStatus `db:"-" json:"inspection_status,omitempty"`
 }
 
 type ProductLot struct {
@@ -49,6 +51,8 @@ type ProductLot struct {
 	Version        int64  `db:"version" json:"version"`
 	CreatedBy      string `db:"created_by" json:"created_by"`
 	CreatedAt      string `db:"created_at" json:"created_at"`
+
+	InspectionStatus *batchInspectionStatus `db:"-" json:"inspection_status,omitempty"`
 }
 
 const sampleTypeJoin = ` JOIN sample_types t ON t.id=f.sample_type_id`
@@ -178,16 +182,30 @@ func (h HTTP) updateRegistration(c *gin.Context) {
 }
 
 func (h HTTP) registration(c *gin.Context) {
-	if !query(c) {
+	if !query(c, "include_status") {
+		return
+	}
+	withStatus, ok := statusRequested(c)
+	if !ok {
 		return
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
-		return getRegistration(ctx, q, c.Param("id"))
+		form, err := getRegistration(ctx, q, c.Param("id"))
+		if err != nil || !withStatus {
+			return form, err
+		}
+		forms := []FormRegistration{form}
+		err = attachFormStatuses(ctx, q, forms)
+		return forms[0], err
 	})
 }
 
 func (h HTTP) registrations(c *gin.Context) {
-	if !query(c, "page", "page_size", "shared_form_no", "keyword") {
+	if !query(c, "page", "page_size", "shared_form_no", "keyword", "include_status") {
+		return
+	}
+	withStatus, ok := statusRequested(c)
+	if !ok {
 		return
 	}
 	page, size, err := httpx.Pagination(c)
@@ -210,12 +228,19 @@ func (h HTTP) registrations(c *gin.Context) {
 		}
 		forms := []FormRegistration{}
 		args = append(args, size, (page-1)*size)
-		err := q.SelectContext(ctx, &forms, q.Rebind(`SELECT `+registrationColumns+registrationTable+where+
-			` ORDER BY f.created_at DESC,f.id DESC LIMIT ? OFFSET ?`), args...)
+		if err := q.SelectContext(ctx, &forms, q.Rebind(`SELECT `+registrationColumns+registrationTable+where+
+			` ORDER BY f.created_at DESC,f.id DESC LIMIT ? OFFSET ?`), args...); err != nil {
+			return nil, err
+		}
 		for i := range forms {
 			forms[i].deriveAllocation()
 		}
-		return httpx.NewPage(forms, total, page, size), err
+		if withStatus {
+			if err := attachFormStatuses(ctx, q, forms); err != nil {
+				return nil, err
+			}
+		}
+		return httpx.NewPage(forms, total, page, size), nil
 	})
 }
 

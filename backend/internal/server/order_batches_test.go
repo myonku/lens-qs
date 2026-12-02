@@ -92,6 +92,16 @@ func TestOrderBatchAllocationAndHistoricalTrace(t *testing.T) {
 	if candidates.Total != 2 || len(candidates.Items) != 2 {
 		t.Fatal("shared list did not return two orders", candidates)
 	}
+	candidateNumbers := map[string]string{}
+	for _, candidate := range candidates.Items {
+		candidateNumbers[candidate.ID] = candidate.OrderBatchNo
+	}
+	if candidateNumbers[first.ID] != "01" || candidateNumbers[second.ID] != "02" {
+		t.Fatal("candidate batch numbers must use at least two digits", candidateNumbers)
+	}
+	if got := f.call("GET", "/product-lots?form_registration_id="+form.ID+"&shared_form_no=QS-TWO", "", 200).Data; !bytes.Equal(got, want) {
+		t.Fatal("candidate alias returned different batch numbers or IDs", string(got))
+	}
 	f.call("GET", fmt.Sprintf("/reports/product-lots/%s?as_of=%s&through_event_id=%d", second.ID, url.QueryEscape(early.AsOf), early.Through), "", 404)
 
 	groupA2 := f.group(second.ID, opA, f.token)
@@ -146,7 +156,7 @@ func TestOrderBatchAllocationAndHistoricalTrace(t *testing.T) {
 		t.Fatal("form summaries mixed types or included cancelled quantity", totals)
 	}
 	var batchStats ledger.SummaryResult
-	filter := fmt.Sprintf("form_registration_id=%s&order_batch_no=%s&order_batch_id=%s", form.ID, first.OrderBatchNo, first.ID)
+	filter := fmt.Sprintf("form_registration_id=%s&order_batch_no=%s&order_batch_id=%s", form.ID, candidateNumbers[first.ID], first.ID)
 	decode(t, f.call("GET", "/stats/summary?group_by=form_registration_id,order_batch_id,order_batch_no&"+filter, "", 200).Data, &batchStats)
 	if len(batchStats.Groups) != 1 || batchStats.Groups[0].Count != 1 || batchStats.Groups[0].Counts.Total.KnownSum != 300 {
 		t.Fatal("order batch filters did not isolate its effective records", batchStats)

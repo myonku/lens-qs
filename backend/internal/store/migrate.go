@@ -21,7 +21,7 @@ import (
 	"github.com/myonku/lens-qs-api/migrations"
 )
 
-const LatestSchemaVersion = 15
+const LatestSchemaVersion = 16
 
 // Initialize handles empty databases. The CLI uses Rebuild or Upgrade for
 // older databases, with an inventory fingerprint and verified backup.
@@ -305,7 +305,7 @@ func CheckReady(ctx context.Context, db *sqlx.DB, driver string) error {
 		`SELECT paper_unit_text FROM submission_revisions LIMIT 0`, `SELECT is_rx FROM sample_drawings LIMIT 0`,
 		`SELECT shared_form_no,sample_type_id,form_total_qty,order_batch_counter,version FROM form_registrations LIMIT 0`,
 		`SELECT form_registration_id,order_batch_no,order_batch_qty,normal_route_version,version FROM product_lots LIMIT 0`,
-		`SELECT id,operation_id,field,text,frozen,combination_key FROM person_candidates LIMIT 0`,
+		`SELECT id,operation_id,inspection_kind,field,text,frozen,combination_key FROM person_candidates LIMIT 0`,
 		`SELECT product_lot_id,operation_id,position,previous_operation_id FROM normal_route_steps LIMIT 0`,
 		`SELECT batch_no_source FROM inspection_submissions LIMIT 0`,
 		`SELECT batch_no_counter FROM operation_groups LIMIT 0`,

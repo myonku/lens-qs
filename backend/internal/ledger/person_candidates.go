@@ -21,12 +21,13 @@ var personFields = [...]string{"paper_submitter", "paper_inspector", "paper_mach
 type PersonCandidate struct {
 	ID          string `db:"id" json:"id"`
 	OperationID string `db:"operation_id" json:"operation_id"`
+	Kind        string `db:"inspection_kind" json:"inspection_kind,omitempty"`
 	Field       string `db:"field" json:"field"`
 	Text        string `db:"text" json:"text"`
 	Frozen      *bool  `db:"frozen" json:"frozen,omitempty"`
 }
 
-const personCandidateColumns = `id,operation_id,field,text,frozen`
+const personCandidateColumns = `id,operation_id,inspection_kind,field,text,frozen`
 
 type candidateName struct {
 	field, text, key string
@@ -52,7 +53,7 @@ func personCombination(value, path string) (display, key string, err error) {
 	return display, hex.EncodeToString(combination[:]), nil
 }
 
-func (r *Repository) rememberPeople(operationID string, base, content Content, prefix string) error {
+func (r *Repository) rememberPeople(operationID, kind string, base, content Content, prefix string) error {
 	previous := paperPeople(base)
 	var names []candidateName
 	for i, value := range paperPeople(content) {
@@ -70,7 +71,7 @@ func (r *Repository) rememberPeople(operationID string, base, content Content, p
 	if len(names) == 0 {
 		return nil
 	}
-	_, err := r.insertPersonCandidates(operationID, names)
+	_, err := r.insertPersonCandidates(operationID, kind, names)
 	return err
 }
 
@@ -83,16 +84,16 @@ func candidateOperation(ctx context.Context, q store.Reader, operationID string)
 	return err
 }
 
-func (r *Repository) insertPersonCandidates(operationID string, names []candidateName) ([]PersonCandidate, error) {
+func (r *Repository) insertPersonCandidates(operationID, kind string, names []candidateName) ([]PersonCandidate, error) {
 	w := r.w
-	args := make([]any, 0, 5*len(names))
+	args := make([]any, 0, 6*len(names))
 	for _, name := range names {
-		args = append(args, id.New(), operationID, name.field, name.key, name.text)
+		args = append(args, id.New(), operationID, kind, name.field, name.key, name.text)
 	}
-	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?),", len(names)), ",")
+	values := strings.TrimSuffix(strings.Repeat("(?,?,?,?,?,?),", len(names)), ",")
 	var added []PersonCandidate
-	err := w.SelectContext(w.Context, &added, w.Rebind(`INSERT INTO person_candidates(id,operation_id,field,combination_key,text) VALUES`+values+
-		` ON CONFLICT(operation_id,field,combination_key) DO NOTHING RETURNING `+personCandidateColumns), args...)
+	err := w.SelectContext(w.Context, &added, w.Rebind(`INSERT INTO person_candidates(id,operation_id,inspection_kind,field,combination_key,text) VALUES`+values+
+		` ON CONFLICT(operation_id,inspection_kind,field,combination_key) DO NOTHING RETURNING `+personCandidateColumns), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -104,8 +105,29 @@ func (r *Repository) insertPersonCandidates(operationID string, names []candidat
 	return added, nil
 }
 
+func candidateKind(c *gin.Context, accountKind string) (string, error) {
+	kind, present := c.GetQuery("inspection_kind")
+	if !present {
+		return accountKind, nil
+	}
+	if kind != "NORMAL" && kind != "SAMPLING" {
+		return "", httpx.BadRequest("非法 inspection_kind")
+	}
+	return kind, nil
+}
+
 func (h HTTP) personCandidates(c *gin.Context) {
-	if !query(c) {
+	if !query(c, "inspection_kind") {
+		return
+	}
+	principal := middleware.CurrentPrincipal(c)
+	kind, err := candidateKind(c, principal.AccountType)
+	if err != nil {
+		httpx.Fail(c, err)
+		return
+	}
+	if !principal.IsAdmin && kind != principal.AccountType {
+		httpx.Fail(c, typeForbidden(principal.AccountType, kind))
 		return
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
@@ -113,13 +135,12 @@ func (h HTTP) personCandidates(c *gin.Context) {
 		if err := candidateOperation(ctx, q, operationID); err != nil {
 			return nil, err
 		}
-		selectSQL := `SELECT ` + personCandidateColumns + ` FROM person_candidates WHERE operation_id=?`
-		admin := middleware.IsAdmin(c)
-		if !admin {
+		selectSQL := `SELECT ` + personCandidateColumns + ` FROM person_candidates WHERE operation_id=? AND inspection_kind=?`
+		if !principal.IsAdmin {
 			selectSQL += ` AND frozen=0`
 		}
 		var rows []PersonCandidate
-		if err := q.SelectContext(ctx, &rows, q.Rebind(selectSQL+` ORDER BY text,id`), operationID); err != nil {
+		if err := q.SelectContext(ctx, &rows, q.Rebind(selectSQL+` ORDER BY text,id`), operationID, kind); err != nil {
 			return nil, err
 		}
 		values := make(map[string][]PersonCandidate, len(personFields))
@@ -127,13 +148,23 @@ func (h HTTP) personCandidates(c *gin.Context) {
 			values[field] = []PersonCandidate{}
 		}
 		for _, row := range rows {
-			if !admin {
+			if !principal.IsAdmin {
 				row.Frozen = nil
 			}
 			values[row.Field] = append(values[row.Field], row)
 		}
 		return values, nil
 	})
+}
+
+func (h HTTP) writePersonCandidate(c *gin.Context, raw []byte, status int, fn func(*Repository, string) (Mutation, error)) {
+	h.write(c, raw, status, candidateWrite, func(r *Repository) (Mutation, error) {
+		kind, err := candidateKind(c, r.w.Actor.Kind)
+		if err != nil {
+			return Mutation{}, err
+		}
+		return fn(r, kind)
+	}, func(m Mutation) any { return m.Candidate }, "inspection_kind")
 }
 
 func (h HTTP) createPersonCandidate(c *gin.Context) {
@@ -146,7 +177,7 @@ func (h HTTP) createPersonCandidate(c *gin.Context) {
 		httpx.Fail(c, err)
 		return
 	}
-	h.write(c, raw, 201, candidateWrite, func(r *Repository) (Mutation, error) {
+	h.writePersonCandidate(c, raw, 201, func(r *Repository, kind string) (Mutation, error) {
 		operationID := c.Param("operation_id")
 		if err := candidateOperation(r.w.Context, r.w, operationID); err != nil {
 			return Mutation{}, err
@@ -161,7 +192,7 @@ func (h HTTP) createPersonCandidate(c *gin.Context) {
 		if key == "" {
 			return Mutation{}, invalid("person_text_required", "text")
 		}
-		added, err := r.insertPersonCandidates(operationID, []candidateName{{in.Field, display, key}})
+		added, err := r.insertPersonCandidates(operationID, kind, []candidateName{{in.Field, display, key}})
 		if err != nil {
 			return Mutation{}, err
 		}
@@ -169,9 +200,9 @@ func (h HTTP) createPersonCandidate(c *gin.Context) {
 			return Mutation{Candidate: &added[0]}, nil
 		}
 		candidate, err := readOne[PersonCandidate](r.w.Context, r.w, `SELECT `+personCandidateColumns+` FROM person_candidates
-			WHERE operation_id=? AND field=? AND combination_key=?`, operationID, in.Field, key)
+			WHERE operation_id=? AND inspection_kind=? AND field=? AND combination_key=?`, operationID, kind, in.Field, key)
 		return Mutation{Candidate: &candidate}, err
-	}, func(m Mutation) any { return m.Candidate })
+	})
 }
 
 func (h HTTP) updatePersonCandidate(c *gin.Context) {
@@ -183,13 +214,13 @@ func (h HTTP) updatePersonCandidate(c *gin.Context) {
 		httpx.Fail(c, err)
 		return
 	}
-	h.write(c, raw, 200, candidateWrite, func(r *Repository) (Mutation, error) {
+	h.writePersonCandidate(c, raw, 200, func(r *Repository, kind string) (Mutation, error) {
 		if in.Frozen == nil {
 			return Mutation{}, httpx.BadRequest("frozen 必填")
 		}
 		w := r.w
-		before, err := readOne[PersonCandidate](w.Context, w, `SELECT `+personCandidateColumns+` FROM person_candidates WHERE id=? AND operation_id=?`,
-			c.Param("candidate_id"), c.Param("operation_id"))
+		before, err := readOne[PersonCandidate](w.Context, w, `SELECT `+personCandidateColumns+` FROM person_candidates WHERE id=? AND operation_id=? AND inspection_kind=?`,
+			c.Param("candidate_id"), c.Param("operation_id"), kind)
 		if err != nil {
 			return Mutation{}, err
 		}
@@ -205,7 +236,7 @@ func (h HTTP) updatePersonCandidate(c *gin.Context) {
 			action = "freeze"
 		}
 		return Mutation{Candidate: &after}, w.Event(action, "person_candidate", after.ID, before, after, nil)
-	}, func(m Mutation) any { return m.Candidate })
+	})
 }
 
 func (h HTTP) deletePersonCandidate(c *gin.Context) {
@@ -213,13 +244,13 @@ func (h HTTP) deletePersonCandidate(c *gin.Context) {
 		httpx.Fail(c, httpx.BadRequest("删除候选不接受请求正文"))
 		return
 	}
-	h.write(c, nil, 200, candidateWrite, func(r *Repository) (Mutation, error) {
+	h.writePersonCandidate(c, nil, 200, func(r *Repository, kind string) (Mutation, error) {
 		w := r.w
-		candidate, err := readOne[PersonCandidate](w.Context, w, `DELETE FROM person_candidates WHERE id=? AND operation_id=? RETURNING `+personCandidateColumns,
-			c.Param("candidate_id"), c.Param("operation_id"))
+		candidate, err := readOne[PersonCandidate](w.Context, w, `DELETE FROM person_candidates WHERE id=? AND operation_id=? AND inspection_kind=? RETURNING `+personCandidateColumns,
+			c.Param("candidate_id"), c.Param("operation_id"), kind)
 		if err != nil {
 			return Mutation{}, err
 		}
 		return Mutation{Candidate: &candidate}, w.Event("delete", "person_candidate", candidate.ID, candidate, nil, nil)
-	}, func(m Mutation) any { return m.Candidate })
+	})
 }

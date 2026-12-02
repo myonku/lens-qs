@@ -211,6 +211,8 @@ func TestG2AnnualScalePerformance(t *testing.T) {
 		return p95
 	}
 	queryP95 := measure("1000-scope/page100", "/submissions?machine_no=target&page_size=100", 20)
+	measure("form-status/page100", "/form-registrations?include_status=true&page_size=100", 5)
+	measure("order-status/page100", "/order-batches?include_status=true&page_size=100", 5)
 	measure("summary-100000", "/stats/summary?group_by=machine_no", 5)
 	measure("defects-1000", "/stats/defects?machine_no=target", 5)
 	measure("history-order100", "/reports/product-lots/perf-lot-0", 5)

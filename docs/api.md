@@ -47,9 +47,9 @@ Cookie 默认 sid、HttpOnly、Path=/、SameSite=Lax，HTTPS 使用 Secure；也
 
 ### 1.3 写入幂等与并发
 
-表单、订单批次、工序组、检验单、合格率目标和人员候选的写请求携带调用方生成的非空 `X-Idempotency-Key`。作用域为系统用户，默认成功结果保留 24 小时。每个键仅用于同一方法、实际路径和原始请求体。
+表单、订单批次、工序组、检验单、合格率目标和人员候选的写请求携带调用方生成的非空 `X-Idempotency-Key`。作用域为系统用户，默认成功结果保留 24 小时。每个键仅用于同一方法、实际路径、查询参数和原始请求体。
 
-指纹绑定方法、实际路径、原始 UTF-8 正文和当前账户类型。同键同指纹回放首次成功 HTTP/正文并返回 `X-Idempotent-Replay: true`；同键不同请求409 idempotency_key_reused。并发原键等待后回放或返回409 request_in_progress；503/断线可原键原文重试。非2xx不缓存成功结果，修改请求内容使用新键。
+指纹绑定方法、实际路径、查询参数、原始 UTF-8 正文和当前账户类型。同键同指纹回放首次成功 HTTP/正文并返回 `X-Idempotent-Replay: true`；同键不同请求409 idempotency_key_reused。并发原键等待后回放或返回409 request_in_progress；503/断线可原键原文重试。非2xx不缓存成功结果，修改请求内容使用新键。
 
 回放前重新认证并在写事务内检查当前账户的只读标记。回放成功结果先于 expected_version 检查。只读标记、管理员标记、工序分配或账户类型变更会撤销会话并清除幂等结果。幂等 TTL 到期后按新请求校验，仍须业务防重，不能把 TTL 当永久防重。
 
@@ -183,7 +183,7 @@ issues元素为 `{code,severity,path,message}`，severity固定warning。资料�
 
 ### 2.5 详情结果 Detail
 
-所有单据详情与保存成功 data 均含 `submission`、`current_revision`、`derived` 和 `issues`。已归组的详情还含订单批次对象 `product_lot`。列表和详情以当前登记投影样品字段，`current_revision.id` 仍指向实际保存的内容版本。历史工序组中的详情使用对应时点的登记。
+所有单据详情与保存成功 data 均含 `submission`、`current_revision`、`derived` 和 `issues`。已归组的详情还含订单批次对象 `product_lot`。单据 GET 列表和详情提供当前 `operation_group` 摘要，并以当前登记投影样品字段。`current_revision.id` 指向实际保存的内容版本。历史工序组中的详情使用对应时点的登记。
 
 ```json
 {
@@ -205,6 +205,14 @@ issues元素为 `{code,severity,path,message}`，severity固定warning。资料�
     "version": 1,
     "created_by": "admin-a",
     "created_at": "2026-11-05T00:50:00Z"
+  },
+  "operation_group": {
+    "id": "group-a",
+    "operation_id": "op-arc",
+    "operation_code": "ARC镀膜",
+    "operation_label": "ARC镀膜",
+    "inspection_kind": "NORMAL",
+    "reporting_state": "OPEN"
   },
   "submission": {
     "id": "sub-a",
@@ -430,13 +438,15 @@ Drawing为 `{id,seq_no,drawing_no,project_code,model_code,spec_code,size_code,si
 
 ### 4.4 人员候选
 
-`GET /inspection-operations/{operation_id}/person-candidates` 无参数。200 的 `data` 固定含 `paper_submitter`、`paper_inspector`、`paper_machine_operator`、`paper_handover_by` 四个数组，空项为 `[]`。用稳定工序 ID 查询，正常检验与抽检共用候选。每项返回 `{id,operation_id,field,text}`。管理员同时收到冻结项及每项的 `frozen` 布尔值，普通账户只收到可用项。
+`GET /inspection-operations/{operation_id}/person-candidates` 按稳定工序 ID 和检验类型查询。`inspection_kind` 可为 `NORMAL` 或 `SAMPLING`，省略时取当前账户类型。普通账户仅查询本类型的可用项，跨类型返回 403 `inspection_kind_forbidden`。管理员可指定任一类型，并收到该名单中的冻结项及每项的 `frozen` 布尔值。
 
-启用且非只读的管理员可 POST 到同一路径，正文为 `{field,text}`，201 返回候选。相同组合返回原候选及原状态。PATCH 到该路径下的 `/{candidate_id}`，正文为 `{frozen:true}` 或 `{frozen:false}`，200 返回更新后的候选。写请求带幂等键。维护记录操作者、时间和前后值，可按 `entity=person_candidate` 查审计。
+200 的 `data` 固定含 `paper_submitter`、`paper_inspector`、`paper_machine_operator`、`paper_handover_by` 四个数组，空项为 `[]`。每项返回 `{id,operation_id,inspection_kind,field,text}`。
 
-同样权限的管理员可向 `/{candidate_id}` 发送 DELETE。请求携带 `X-Idempotency-Key`，正文留空。支持删除启用或冻结的候选，成功返回 200 和删除前的候选。候选不存在或不属于指定工序时返回 404。删除保留已保存的单据文本，并记录 `delete` 审计。以后再次手填并收录同一组合时，会生成新的候选 ID。
+启用且非只读的管理员可 POST 到同一路径，正文为 `{field,text}`，201 返回候选。同一工序、检验类型和字段下的相同组合返回原候选及原状态。PATCH 到该路径下的 `/{candidate_id}`，正文为 `{frozen:true}` 或 `{frozen:false}`，200 返回更新后的候选。维护接口均支持上述 `inspection_kind` 查询参数，并要求幂等键。维护记录操作者、时间和前后值，可按 `entity=person_candidate` 查审计。
 
-候选允许多人。姓名间使用一个或多个半角空格，匹配忽略首尾空格和姓名顺序。首次收录的顺序作为显示顺序，显示文字使用一个半角空格分隔。单据版本保存实际文本。省略、null 或仅含半角空格表示未填。制表符、换行和全角空格等其他空白返回 422 `invalid_person_format`，`details.path` 指向 `text`、`content.<字段>` 或 `patch.<字段>`。格式校验适用于新单和实际变更的人员字段。候选可由手填组合自动收录，冻结的组合仍可手填并保持冻结。
+同样权限的管理员可向 `/{candidate_id}` 发送 DELETE。请求携带 `X-Idempotency-Key`，正文留空。支持删除启用或冻结的候选，成功返回 200 和删除前的候选。PATCH 和 DELETE 按工序及检验类型定位候选，查无匹配时返回 404。删除保留已保存的单据文本，并记录 `delete` 审计。以后再次手填并收录同一组合时，会生成新的候选 ID。
+
+候选允许多人。姓名间使用一个或多个半角空格，匹配忽略首尾空格和姓名顺序。首次收录的顺序作为显示顺序，显示文字使用一个半角空格分隔。单据版本保存实际文本。省略、null 或仅含半角空格表示未填。制表符、换行和全角空格等其他空白返回 422 `invalid_person_format`，`details.path` 指向 `text`、`content.<字段>` 或 `patch.<字段>`。格式校验适用于新单和实际变更的人员字段。手填组合随单据保存自动收录到对应工序和检验类型的名单。冻结的组合仍可手填并保持冻结。
 
 ## 5. 字段目录与模板
 
@@ -466,7 +476,7 @@ surfaces为`{code,label}`数组，固定按concave/convex/both排列，中文名
 
 `PATCH /order-batches/{id}` 通过订单批次 ID 更正数量，正文为 `{order_batch_qty,expected_version,reason}`。`reason` 必填。新数量须符合表单配额，且覆盖本批次正常检验各校验范围的有效表头累计量。更正后的工序状态和配额在同一事务提交。管理员可在表单闭合或批次已填报后更正。正常累计超限时可先合法作废相关检验单，再调整登记量。
 
-`GET /order-batches` 是两类检验账号共用的填报候选。可按 `form_registration_id` 精确筛选、按 `shared_form_no` 包含匹配或按 `sample_identity` 精确匹配，`keyword` 搜索表单号、图纸及样品原文。使用 `page` 和 `page_size` 分页。每项分别提供 `shared_form_no`、`order_batch_no`、`order_batch_id`、批次数量及样品资料。前端用两个号码显示候选，用稳定订单 ID 建组。`GET /product-lots` 同样列出订单批次，`GET /product-lots/{id}` 读取订单详情。
+`GET /order-batches` 是两类检验账号共用的填报候选。可按 `form_registration_id` 精确筛选、按 `shared_form_no` 包含匹配或按 `sample_identity` 精确匹配，`keyword` 搜索表单号、图纸及样品原文。使用 `page` 和 `page_size` 分页。每项分别提供 `shared_form_no`、`order_batch_no`、`order_batch_id`、批次数量及样品资料。候选的 `order_batch_no` 为至少两位的文本，如 `"01"`、`"09"`、`"10"`、`"100"`。前端用两个号码显示候选，用稳定订单 ID 建组。`GET /product-lots` 是同一候选列表。`GET /order-batches/{id}` 和 `GET /product-lots/{id}` 按 ID 读取批次详情，详情的批次号使用登记编号。
 
 订单批次列表按 `created_at` 降序。同秒创建的记录按 `order_batch_no` 的数值降序，再按 `order_batch_id` 降序。
 
@@ -498,6 +508,16 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 | can_close / can_reopen | 当前状态满足手动少收关闭或开放的业务条件，写入时另校验权限和版本 |
 
 `close` 和 `reopen` 正文为 `{expected_version,reason}`，原因非空。`close` 要求正常后序的最终目标已知，至少一张有效单据，检验总数齐全且累计低于目标。`reopen` 适用于手动关闭的正常组。任一支路发起时用该组版本校验，同步关闭或开放两组。成功返回 200 `{group,progress,completion?}`，联动动作按两组分别记录审计，并在同一事务内推进版本。共同数量进度变化也推进两侧已建组的版本。
+
+### 6.4 当前检验进度
+
+表单和订单批次的 GET 列表及详情支持 `include_status=true`，在各记录上附加 `inspection_status`。`/product-lots` 及其详情也支持此参数。省略或传 `false` 时省略该字段。分页、筛选、登记资料和进度来自同一读快照。列表返回当前页各记录的进度，表单级进度覆盖该表单下全部订单批次。指定 `form_registration_id` 查询订单批次列表，可分页展开某张表单的批次进度。
+
+**表单进度**包含 `normal_state`、`order_batch_count`、`closed_order_batch_count` 和 `operations`。`operations` 按检验类型及工序汇总，每项含 `operation_id`、`operation_label`、`inspection_kind`、涉及该工序的 `order_batch_count`、已建组的 `started_order_batch_count`、已关闭的 `closed_order_batch_count` 及数量字段。正常工序按各批已绑定的路线计入，抽检工序按已建组计入。任一批次已开始正常检验，表单即进入 `IN_PROGRESS`。配额已分完、存在订单批次且全部批次正常检验关闭时为 `CLOSED`。
+
+**订单批次进度**包含 `normal_state`、`route_operation_count`、`closed_operation_count` 和 `operations`。正常检验按绑定路线列出每道工序及 `previous_operation_id`，随后列出已建组的抽检工序。各项含 `operation_id`、`operation_label`、`inspection_kind`、`operation_group_id`、`reporting_state` 和数量字段。路线内待建组的工序状态为 `NOT_STARTED`，组 ID 为 `null`。批次的 `normal_state` 在正常组建立后为 `IN_PROGRESS`，路线工序全部关闭后为 `CLOSED`。抽检组的填报状态为 `OPEN`。
+
+表单和批次的 `normal_state` 初始为 `NOT_STARTED`，工序数组为空时返回 `[]`。工序数量字段包括 `active_submission_count`、`recorded_qty` 和 `pending_total_count`，分别表示有效单数、有效单当前版已知检验总片数以及缺少该数量的有效单数。ARC 后的两支路各自展示本工序实填量，合用的数量目标见工序组 `completion`。历史时点和逐单版本见第 9 节。
 
 ## 7. 检验单新建、保存与取消
 
@@ -567,11 +587,11 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 
 ### 7.6 GET /submissions、GET /submissions/{id}
 
-GET列表分页，返回每单一个Detail；取消单保留最后版。支持以下参数，均使用当前版字段：
+GET 列表分页，每单返回一个 Detail，取消单保留最后版。已归组的列表和详情同时返回 `product_lot`（表单号、订单批次、样品资料）和 `operation_group`（`id`、`operation_id`、`operation_code`、`operation_label`、`inspection_kind`、`reporting_state` 及适用时的 `close_kind`）。未归组单据省略两个对象。以下筛选参数使用当前版和当前归属。
 
 | 参数                                                                                | 语义                                                       |
 | ----------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| form_registration_id,order_batch_id,order_batch_no                                  | 精确筛选。订单号局部唯一，通常与表单号或表单登记 ID 组合 |
+| form_registration_id,order_batch_id,order_batch_no                                  | 精确筛选。批次号在表单内唯一，通常与表单号或表单登记 ID 组合，接受 `01` 和 `1` 两种写法 |
 | product_lot_id,operation_group_id,operation_id                                      | 精确归属，`product_lot_id` 为订单批次 ID 的别名 |
 | shared_form_no,sample_type_id,sample_identity                                        | 当前登记的表单号、类型 ID、图纸原文精确匹配                |
 | inspection_kind                                                                     | NORMAL/SAMPLING/ALL，默认ALL                               |

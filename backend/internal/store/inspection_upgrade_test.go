@@ -129,3 +129,46 @@ func TestUpgradeFromThirteenPreservesInspectionData(t *testing.T) {
 		t.Fatal("rejected order batch upgrade changed the database", err)
 	}
 }
+
+func TestUpgradeFromFifteenScopesPersonCandidates(t *testing.T) {
+	db, driver := FixtureDB(t, false)
+	ctx := context.Background()
+	if _, err := migrate(ctx, db, driver, 15, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO users(id,username,password_hash,created_at,updated_at)
+			VALUES('legacy','legacy','test-hash','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')`,
+		`INSERT INTO dict_items(id,category,code,label,sort_no,active,created_at,updated_at)
+			VALUES('op','inspection_operation','OP','工序',10,1,'2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')`,
+		`INSERT INTO form_registrations(id,shared_form_no,sample_type_id,form_total_qty,version,created_by,created_at)
+			VALUES('form','FORM-1','sample-type-05',10,1,'legacy','2026-12-01T00:00:00Z')`,
+		`INSERT INTO product_lots(id,form_registration_id,order_batch_no,order_batch_qty,version,created_by,created_at)
+			VALUES('order','form','1',10,1,'legacy','2026-12-01T00:00:00Z')`,
+		`INSERT INTO person_candidates(id,operation_id,field,combination_key,text,frozen)
+			VALUES('existing','op','paper_submitter','key','原有候选',1)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before, err := Inspect(ctx, db, driver)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Upgrade(ctx, db, driver, before.Fingerprint); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckReady(ctx, db, driver); err != nil {
+		t.Fatal(err)
+	}
+	var candidates []string
+	if err := db.Select(&candidates, `SELECT id||':'||inspection_kind||':'||text||':'||CAST(frozen AS TEXT) FROM person_candidates`); err != nil ||
+		!slices.Equal(candidates, []string{"existing:NORMAL:原有候选:1"}) {
+		t.Fatal("legacy candidates did not retain their IDs and freeze state in the normal list", candidates, err)
+	}
+	var number string
+	if err := db.Get(&number, `SELECT order_batch_no FROM product_lots WHERE id='order'`); err != nil || number != "1" {
+		t.Fatal("candidate migration altered saved orders", number, err)
+	}
+}

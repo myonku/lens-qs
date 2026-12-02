@@ -78,12 +78,23 @@ type Revision struct {
 	SavedAt      string  `json:"saved_at"`
 	Reason       *string `json:"reason"`
 }
+type SubmissionGroup struct {
+	ID             string `db:"group_id" json:"id"`
+	OperationID    string `db:"operation_id" json:"operation_id"`
+	OperationCode  string `db:"operation_code" json:"operation_code"`
+	OperationLabel string `db:"operation_label" json:"operation_label"`
+	Kind           string `db:"inspection_kind" json:"inspection_kind"`
+	State          string `db:"reporting_state" json:"reporting_state"`
+	CloseKind      string `db:"close_kind" json:"close_kind,omitempty"`
+}
+
 type Detail struct {
-	Submission Submission  `json:"submission"`
-	Revision   Revision    `json:"current_revision"`
-	Derived    Derived     `json:"derived"`
-	Issues     []Issue     `json:"issues"`
-	Lot        *ProductLot `json:"product_lot,omitempty"`
+	Submission Submission       `json:"submission"`
+	Revision   Revision         `json:"current_revision"`
+	Derived    Derived          `json:"derived"`
+	Issues     []Issue          `json:"issues"`
+	Lot        *ProductLot      `json:"product_lot,omitempty"`
+	Group      *SubmissionGroup `json:"operation_group,omitempty"`
 }
 type Mutation struct {
 	Registration *FormRegistration `json:"form_registration,omitempty"`
@@ -450,7 +461,7 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	if e = lot.checkEcho(echo, prefix, lot.RegistrationID); e != nil {
 		return Detail{}, e
 	}
-	if e = r.rememberPeople(group.OperationID, base, content, prefix); e != nil {
+	if e = r.rememberPeople(group.OperationID, group.Kind, base, content, prefix); e != nil {
 		return Detail{}, e
 	}
 	lot.applyTo(&content)
@@ -493,7 +504,7 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	if e = w.Event("content_saved", "submission", s.ID, before, s, in.Reason); e != nil {
 		return Detail{}, e
 	}
-	return Detail{s, rev, d, issues, &lot}, nil
+	return Detail{Submission: s, Revision: rev, Derived: d, Issues: issues, Lot: &lot}, nil
 }
 func (r *Repository) insertRevision(rev Revision, d Derived) error {
 	w := r.w

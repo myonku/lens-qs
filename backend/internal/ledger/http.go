@@ -25,6 +25,7 @@ func Register(g *gin.RouterGroup, db *sqlx.DB) {
 	g.PATCH("/form-registrations/:id", h.updateRegistration)
 	g.POST("/form-registrations/:id/order-batches", h.createOrderBatch)
 	g.GET("/order-batches", h.lots)
+	g.GET("/order-batches/:id", h.lot)
 	g.PATCH("/order-batches/:id", h.updateOrderBatch)
 	g.GET("/dict/sample-types", h.sampleTypes)
 	g.GET("/inspection-operations/:operation_id/person-candidates", h.personCandidates)
@@ -91,11 +92,17 @@ func kindAllowed(kind *string, r *Repository) error {
 	}
 	return nil
 }
-func (h HTTP) write(c *gin.Context, raw []byte, status int, scope writeScope, fn func(*Repository) (Mutation, error), project func(Mutation) any) {
-	if !query(c) {
+func (h HTTP) write(c *gin.Context, raw []byte, status int, scope writeScope, fn func(*Repository) (Mutation, error), project func(Mutation) any, queryNames ...string) {
+	if !query(c, queryNames...) {
 		return
 	}
-	m, replay, e := Write(c.Request.Context(), h.DB, Request{ActorID: middleware.CurrentUserID(c), Key: c.GetHeader("X-Idempotency-Key"), Method: c.Request.Method, Path: c.Request.URL.Path, Raw: raw, SuccessStatus: status, Scope: scope}, nil, fn)
+	path := c.Request.URL.Path
+	if len(queryNames) > 0 {
+		if values := c.Request.URL.Query().Encode(); values != "" {
+			path += "?" + values
+		}
+	}
+	m, replay, e := Write(c.Request.Context(), h.DB, Request{ActorID: middleware.CurrentUserID(c), Key: c.GetHeader("X-Idempotency-Key"), Method: c.Request.Method, Path: path, Raw: raw, SuccessStatus: status, Scope: scope}, nil, fn)
 	if e != nil {
 		httpx.Fail(c, store.StorageError(e))
 		return
@@ -322,15 +329,29 @@ func (h HTTP) groupState(c *gin.Context) {
 	})
 }
 func (h HTTP) lot(c *gin.Context) {
-	if !query(c) {
+	if !query(c, "include_status") {
+		return
+	}
+	withStatus, ok := statusRequested(c)
+	if !ok {
 		return
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
-		return getLot(ctx, q, c.Param("id"))
+		lot, err := getLot(ctx, q, c.Param("id"))
+		if err != nil || !withStatus {
+			return lot, err
+		}
+		lots := []ProductLot{lot}
+		err = attachBatchStatuses(ctx, q, lots)
+		return lots[0], err
 	})
 }
 func (h HTTP) lots(c *gin.Context) {
-	if !query(c, "page", "page_size", "form_registration_id", "shared_form_no", "keyword", "sample_identity") {
+	if !query(c, "page", "page_size", "form_registration_id", "shared_form_no", "keyword", "sample_identity", "include_status") {
+		return
+	}
+	withStatus, ok := statusRequested(c)
+	if !ok {
 		return
 	}
 	page, size, err := httpx.Pagination(c)
@@ -364,9 +385,19 @@ func (h HTTP) lots(c *gin.Context) {
 		}
 		out := []ProductLot{}
 		args = append(args, size, (page-1)*size)
-		err := q.SelectContext(ctx, &out, q.Rebind(`SELECT `+lotColumns+lotTable+where+
-			` ORDER BY p.created_at DESC,LENGTH(p.order_batch_no) DESC,p.order_batch_no DESC,p.id DESC LIMIT ? OFFSET ?`), args...)
-		return httpx.NewPage(out, total, page, size), err
+		if err := q.SelectContext(ctx, &out, q.Rebind(`SELECT `+lotColumns+lotTable+where+
+			` ORDER BY p.created_at DESC,LENGTH(p.order_batch_no) DESC,p.order_batch_no DESC,p.id DESC LIMIT ? OFFSET ?`), args...); err != nil {
+			return nil, err
+		}
+		for i := range out {
+			out[i].OrderBatchNo = displayOrderBatchNo(out[i].OrderBatchNo)
+		}
+		if withStatus {
+			if err := attachBatchStatuses(ctx, q, out); err != nil {
+				return nil, err
+			}
+		}
+		return httpx.NewPage(out, total, page, size), nil
 	})
 }
 func (h HTTP) group(c *gin.Context) {

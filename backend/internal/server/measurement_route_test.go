@@ -113,6 +113,18 @@ func TestMeasurementRouteCompletionAndRollback(t *testing.T) {
 	if p := groups[oqcOperation].Completion; p.AvailableQty != 46 || *p.TargetQty != 46 {
 		t.Fatal("measurement output leaked into OQC", p)
 	}
+	var current ledger.ProductLot
+	decode(t, f.call("GET", "/order-batches/"+lot.ID+"?include_status=true", "", 200).Data, &current)
+	if status := current.InspectionStatus; status == nil || status.NormalState != "CLOSED" || status.ClosedOperationCount != 4 || len(status.Operations) != 4 {
+		t.Fatal("current status missed completion of the normal route", status)
+	}
+	for _, step := range current.InspectionStatus.Operations {
+		if step.OperationID == ops[combinedOperation] || step.OperationID == ops[measureOperation] {
+			if step.RecordedQty != 50 || step.PreviousOperation == nil || *step.PreviousOperation != arc.OperationID {
+				t.Fatal("current progress must report each branch's own quantity and ARC predecessor", step)
+			}
+		}
+	}
 	var audit [2]completionAudit
 	for i, g := range []ledger.Group{combined, measure} {
 		decode(t, f.call("GET", "/audit-logs?entity=operation_group&entity_id="+g.ID, "", 200).Data, &audit[i])

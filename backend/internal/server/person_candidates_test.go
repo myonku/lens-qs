@@ -16,6 +16,7 @@ func TestPersonCandidatesFormatPermissionsAndRollback(t *testing.T) {
 	n := f.group(lot.ID, op, f.token)
 	m := f.group(lot.ID, other, f.sampling)
 	_, staff := f.newAccount("candidate-staff", fmt.Sprintf(`,"operation_ids":[%q]`, op))
+	_, sampler := f.newAccount("candidate-sampler", fmt.Sprintf(`,"account_type":"SAMPLING","operation_ids":[%q]`, op))
 	_, reviewer := f.newAccount("candidate-reviewer", `,"is_admin":true,"is_read_only":true`)
 	path := "/inspection-operations/" + op + "/person-candidates"
 	const submitter, inspector, operator, handover = "paper_submitter", "paper_inspector", "paper_machine_operator", "paper_handover_by"
@@ -55,16 +56,35 @@ func TestPersonCandidatesFormatPermissionsAndRollback(t *testing.T) {
 		t.Fatal("combinations leaked across fields or created blanks", people)
 	}
 	candidate := people[submitter][0]
-	independent := list("/inspection-operations/"+other+"/person-candidates", staff)[submitter]
+	independent := list("/inspection-operations/"+other+"/person-candidates", sampler)[submitter]
 	if candidate.Text != "张三 李四" || *candidate.Frozen || candidate.ID == people[inspector][0].ID ||
-		len(independent) != 1 || independent[0].ID == candidate.ID || independent[0].Text != "李四 张三" {
+		len(independent) != 1 || independent[0].ID == candidate.ID || independent[0].Text != "李四 张三" || independent[0].Kind != "SAMPLING" {
 		t.Fatal("incorrect display, freeze state or operation scope", people, independent)
 	}
-	shared := f.group(lot.ID, op, f.sampling)
-	f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{"paper_submitter":"李四 张三"}}`, shared.ID),
+	if len(list(path, sampler)[submitter]) != 0 || len(list("/inspection-operations/"+other+"/person-candidates", staff)[submitter]) != 0 {
+		t.Fatal("candidate leaked across inspection kinds or operations")
+	}
+	samplingGroup := f.group(lot.ID, op, f.sampling)
+	f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{"paper_submitter":"李四 张三"}}`, samplingGroup.ID),
 		f.sampling, "same-operation-sampling", 201)
-	if same := list(path, staff)[submitter]; len(same) != 1 || same[0].ID != candidate.ID {
-		t.Fatal("inspection kinds did not share the candidate", same)
+	samplingPath := path + "?inspection_kind=SAMPLING"
+	samplingPeople := list(samplingPath, f.token)[submitter]
+	if len(samplingPeople) != 1 || samplingPeople[0].Kind != "SAMPLING" || samplingPeople[0].ID == candidate.ID || samplingPeople[0].Text != "李四 张三" {
+		t.Fatal("sampling did not remember its own combination", samplingPeople)
+	}
+	samplingItem := path + "/" + samplingPeople[0].ID
+	requireReason(t, f.request("GET", "/api/v2"+samplingPath, "", staff, "", 403), "inspection_kind_forbidden")
+	f.call("GET", path+"?inspection_kind=ALL", "", 400)
+	f.call("PATCH", samplingItem, `{"frozen":true}`, 404)
+	f.call("DELETE", samplingItem, "", 404)
+	f.call("PATCH", samplingItem+"?inspection_kind=SAMPLING", `{"frozen":true}`, 200)
+	if len(list(path, sampler)[submitter]) != 0 || len(list(path, staff)[submitter]) != 1 {
+		t.Fatal("freezing a sampling candidate affected the wrong list")
+	}
+	f.call("PATCH", samplingItem+"?inspection_kind=SAMPLING", `{"frozen":false}`, 200)
+	f.call("DELETE", samplingItem+"?inspection_kind=SAMPLING", "", 200)
+	if len(list(path, sampler)[submitter]) != 0 || list(path, staff)[submitter][0].ID != candidate.ID {
+		t.Fatal("deleting a sampling candidate affected the wrong list")
 	}
 	for _, test := range []struct{ value, field string }{{`"张三\t李四"`, inspector}, {`"张三\n李四"`, submitter}, {`"张三　李四"`, handover}} {
 		r := f.call("POST", "/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{%q:%s}}`, n.ID, test.field, test.value), 422)
@@ -77,9 +97,17 @@ func TestPersonCandidatesFormatPermissionsAndRollback(t *testing.T) {
 	create := `{"field":"paper_handover_by","text":" 陈六  赵七 "}`
 	var handoverCandidate ledger.PersonCandidate
 	decode(t, f.call("POST", path, create, 201).Data, &handoverCandidate)
-	if handoverCandidate.Text != "陈六 赵七" {
+	if handoverCandidate.Text != "陈六 赵七" || handoverCandidate.Kind != "NORMAL" {
 		t.Fatal("incorrect candidate text", handoverCandidate)
 	}
+	var samplingHandover ledger.PersonCandidate
+	created := f.request("POST", "/api/v2"+samplingPath, create, f.token, "sampling-handover", 201)
+	decode(t, created.Data, &samplingHandover)
+	replayed := f.request("POST", "/api/v2"+samplingPath, create, f.token, "sampling-handover", 201)
+	if samplingHandover.ID == handoverCandidate.ID || samplingHandover.Kind != "SAMPLING" || !replayed.Replay || !bytes.Equal(created.Data, replayed.Data) {
+		t.Fatal("sampling creation or same-kind replay", samplingHandover, replayed)
+	}
+	requireReason(t, f.request("POST", "/api/v2"+path, create, f.token, "sampling-handover", 409), "idempotency_key_reused")
 	for i, account := range []string{staff, reviewer} {
 		want := []string{"admin_required", "read_only"}[i]
 		requireReason(t, f.request("POST", "/api/v2"+path, create, account, "denied-create", 403), want)
