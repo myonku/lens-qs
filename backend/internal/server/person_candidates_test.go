@@ -41,8 +41,8 @@ func TestPersonCandidatesFormatPermissionsAndRollback(t *testing.T) {
 		}
 	}
 	first := f.save(n.ID, `{"paper_submitter":" 张三 李四 ","paper_inspector":"张三 李四","paper_machine_operator":"王五","paper_handover_by":"  "}`)
-	second := f.save(n.ID, `{"paper_submitter":"李四  张三","paper_handover_by":null}`)
-	if *first.Revision.Content.PaperSubmitter != " 张三 李四 " || *second.Revision.Content.PaperSubmitter != "李四  张三" {
+	second := f.save(n.ID, `{"paper_submitter":"李四  张三 张三 李四","paper_handover_by":null}`)
+	if *first.Revision.Content.PaperSubmitter != " 张三 李四 " || *second.Revision.Content.PaperSubmitter != "李四  张三 张三 李四" {
 		t.Fatal("candidate matching changed the submission text")
 	}
 	var sampled ledger.Detail
@@ -94,7 +94,7 @@ func TestPersonCandidatesFormatPermissionsAndRollback(t *testing.T) {
 		}
 	}
 
-	create := `{"field":"paper_handover_by","text":" 陈六  赵七 "}`
+	create := `{"field":"paper_handover_by","text":" 陈六  赵七 陈六 赵七 "}`
 	var handoverCandidate ledger.PersonCandidate
 	decode(t, f.call("POST", path, create, 201).Data, &handoverCandidate)
 	if handoverCandidate.Text != "陈六 赵七" || handoverCandidate.Kind != "NORMAL" {
@@ -124,9 +124,10 @@ func TestPersonCandidatesFormatPermissionsAndRollback(t *testing.T) {
 	if !retry.Replay || !bytes.Equal(saved.Data, retry.Data) || !*list(path, f.token)[submitter][0].Frozen {
 		t.Fatal("manual text or its replay revived the frozen candidate")
 	}
-	f.call("POST", path, `{"field":"paper_submitter","text":"李四 张三"}`, 201)
-	if !*list(path, f.token)[submitter][0].Frozen {
-		t.Fatal("duplicate creation revived the frozen candidate")
+	var duplicate ledger.PersonCandidate
+	decode(t, f.call("POST", path, `{"field":"paper_submitter","text":"李四 张三 李四 张三"}`, 201).Data, &duplicate)
+	if duplicate.ID != candidate.ID || !*duplicate.Frozen || len(list(path, f.token)[submitter]) != 1 {
+		t.Fatal("duplicate creation did not reuse the frozen candidate", duplicate)
 	}
 	f.call("PATCH", path+"/"+candidate.ID, `{"frozen":false}`, 200)
 	if restored := list(path, staff)[submitter]; len(restored) != 1 || restored[0].Frozen != nil {

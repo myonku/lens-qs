@@ -63,6 +63,9 @@ func (r *Repository) saveOrderBatch(formID, batchID string, expected int64, in o
 		if err != nil {
 			return lot, err
 		}
+		if lot.ArchivedAt != nil {
+			return lot, archivedConflict("order_batch", lot.ID)
+		}
 		if err = checkRegistrationEdit(batchID, lot.Version, expected, in.Reason); err != nil {
 			return lot, err
 		}
@@ -78,6 +81,9 @@ func (r *Repository) saveOrderBatch(formID, batchID string, expected int64, in o
 	form, err := getRegistration(w.Context, w, lot.RegistrationID)
 	if err != nil {
 		return lot, err
+	}
+	if form.ArchivedAt != nil {
+		return lot, archivedConflict("form_registration", form.ID)
 	}
 	change := quantity - lot.Quantity
 	if change > form.RemainingQty {

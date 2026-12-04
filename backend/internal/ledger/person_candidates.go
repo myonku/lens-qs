@@ -43,7 +43,15 @@ func personCombination(value, path string) (display, key string, err error) {
 			return "", "", httpx.Validation("人员姓名之间请使用半角空格", gin.H{"reason": "invalid_person_format", "path": path})
 		}
 	}
-	names := strings.Fields(value)
+	var names []string
+	seen := make(map[string]struct{})
+	for _, name := range strings.Fields(value) {
+		if _, duplicate := seen[name]; duplicate {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
 	display = strings.Join(names, " ")
 	if display == "" {
 		return "", "", nil

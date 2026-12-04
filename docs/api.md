@@ -446,7 +446,7 @@ Drawing为 `{id,seq_no,drawing_no,project_code,model_code,spec_code,size_code,si
 
 同样权限的管理员可向 `/{candidate_id}` 发送 DELETE。请求携带 `X-Idempotency-Key`，正文留空。支持删除启用或冻结的候选，成功返回 200 和删除前的候选。PATCH 和 DELETE 按工序及检验类型定位候选，查无匹配时返回 404。删除保留已保存的单据文本，并记录 `delete` 审计。以后再次手填并收录同一组合时，会生成新的候选 ID。
 
-候选允许多人。姓名间使用一个或多个半角空格，匹配忽略首尾空格和姓名顺序。首次收录的顺序作为显示顺序，显示文字使用一个半角空格分隔。单据版本保存实际文本。省略、null 或仅含半角空格表示未填。制表符、换行和全角空格等其他空白返回 422 `invalid_person_format`，`details.path` 指向 `text`、`content.<字段>` 或 `patch.<字段>`。格式校验适用于新单和实际变更的人员字段。手填组合随单据保存自动收录到对应工序和检验类型的名单。冻结的组合仍可手填并保持冻结。
+候选允许多人。前端可以多选，并用半角空格拼接所选项的 `text`，按原有字符串字段提交。例如同时选中 `A`、`B` 和 `A B` 时，提交 `A B A B`，候选按 `A B` 收录或匹配。姓名间使用一个或多个半角空格，候选匹配忽略首尾空格、姓名顺序及重复姓名。首次收录时按各姓名首次出现的顺序显示，使用一个半角空格分隔。单据版本保存实际提交的文本。省略、null 或仅含半角空格表示未填。制表符、换行和全角空格等其他空白返回 422 `invalid_person_format`，`details.path` 指向 `text`、`content.<字段>` 或 `patch.<字段>`。格式校验适用于新单和实际变更的人员字段。手填组合随单据保存自动收录到对应工序和检验类型的名单。冻结的组合仍可手填并保持冻结。
 
 ## 5. 字段目录与模板
 
@@ -482,6 +482,14 @@ surfaces为`{code,label}`数组，固定按concave/convex/both排列，中文名
 
 工序组、提交正文或补丁可回传表单号、完整样品类型和样品字段供核对，显式 null 同样参与校验。提交的字段须与订单所属表单的当前资料一致。表单登记写入时，型号、规格、大小、左右和图纸原文只能回传对应目录值。
 
+#### 表单与订单批次归档
+
+启用且非只读的管理员可调用 `POST /form-registrations/{id}/archive` 或 `POST /order-batches/{id}/archive`。正文为 `{expected_version,reason}`，原因须非空，并使用 `X-Idempotency-Key`。成功返回 200 及相应登记，版本加一，`archived_at` 为归档时点。归档表单同时归档其未归档的订单批次，每项版本分别推进，并在同一事务中记录 `archive` 审计。
+
+登记的 `inspection_status.normal_state=CLOSED` 或下属没有有效单据时允许归档。没有有效单据包括完全没有填报和全部作废，检查覆盖正常检验与抽检。表单的完成判定包含配额闭合及全部批次正常检验结束。条件不满足时返回 409 `registration_not_archivable`，附登记 ID 和 `active_submission_count`。版本冲突返回 409 `version_conflict`。归档后，登记及下属填报写操作返回 409 `form_registration_archived` 或 `order_batch_archived`。相同幂等键重试回放原响应。
+
+登记列表和批次候选默认隐藏归档项，列表传 `include_archived=true` 可同时查阅。未归档记录的 `archived_at` 为 null。详情、单据、统计、导出及历史报告继续可查。归档保留配额占用和编号，已保存的有效单据仍按原状态参与统计。
+
 ### 6.2 GET/POST /product-lots/{id}/operation-groups
 
 `is_read_only=true` 时，表单、订单批次、工序组和检验单的写请求统一返回 403（`details.reason=read_only`）。该限制优先于工序分配和管理员填报权限，覆盖批量新建、归组、更正、取消及结束或重新开放填报。所有登录用户均可查询和导出。
@@ -501,11 +509,11 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 | 字段 | 含义 |
 | --- | --- |
 | available_qty | 当前可用的累计上限，单位为片 |
-| target_qty | 最终目标，前序结果待定时为 null |
+| target_qty | 最终关闭阈值，前序结果待定时为 null。OQC 按合并工序最终合格产出分档，可能低于 `available_qty` |
 | recorded_qty | 有效单据当前版已填检验总数之和 |
 | pending_total_count | 表头检验总数待补的有效单数 |
 | linked_operation_id / linked_operation_group_id | 另一支路工序 ID 及已建组 ID，适用时返回 |
-| can_close / can_reopen | 当前状态满足手动少收关闭或开放的业务条件，写入时另校验权限和版本 |
+| can_close / can_reopen | 当前状态满足手动少收关闭或开放的业务条件。批次归档后均为 false，写入时另校验权限和版本 |
 
 `close` 和 `reopen` 正文为 `{expected_version,reason}`，原因非空。`close` 要求正常后序的最终目标已知，至少一张有效单据，检验总数齐全且累计低于目标。`reopen` 适用于手动关闭的正常组。任一支路发起时用该组版本校验，同步关闭或开放两组。成功返回 200 `{group,progress,completion?}`，联动动作按两组分别记录审计，并在同一事务内推进版本。共同数量进度变化也推进两侧已建组的版本。
 
@@ -538,7 +546,7 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
     "paper_inspector":"张三","paper_inspected_date":"2026-11-05",
     "paper_machine_operator":"李四","paper_handover_by":"钱七",
     "counts":{"total_qty":100,"qualified_qty":96,"defect_qty":4},
-    "lines":[{"seq":1,"total_qty":100,"qualified_qty":96,"defect_qty":4,"defects":{"prick":{"concave":2,"convex":0,"both":null}},"remark":null}],
+    "lines":[{"seq":1,"total_qty":100,"qualified_qty":96,"defect_qty":4,"defects":{"prick":{"concave":4,"convex":0,"both":null}},"remark":null}],
     "quantity_changes":[{"kind":"LOSS","direction":"DECREASE","quantity":null,"reason":"搬运破损，数量待核对","occurred_date":null,"occurred_at":null}],
     "remark":null
   }
@@ -557,16 +565,24 @@ GET 无参数，200 `{group,progress,completion?}`。正常检验关闭时返回
 
 普通后序在路线前序有有效单据后，可在已提交合格量内先填。未知合格数或超过本单已填总数的合格数暂不计入。超出前序可用合格量返回 422 `total_qty_exceeds_previous_operation_qualified_qty`，附带组 ID、前序组 ID 和名称，以及本次校验使用的 `total_qty` 和 `previous_operation_qualified_qty`。
 
-当前路线在 ARC 镀膜后并行设置 DMC+CNC+LOGO 和量测，两路共用该订单内 ARC 的可用合格量及订单数量上限。ARC 最终产出已确定、两路有效单表头总数齐全且合计到达目标时，两组同事务关闭，必要时补建零量空组。OQC 只取 DMC+CNC+LOGO 的可用合格量。两支路关闭且合并工序合格数齐全后，OQC 获得最终目标。全部走量测时目标为零，OQC 可跳过建组，已建空组可自动关闭。
+当前路线在 ARC 镀膜后并行设置 DMC+CNC+LOGO 和量测，两路共用该订单内 ARC 的可用合格量及订单数量上限。ARC 最终产出已确定、两路有效单表头总数齐全且合计到达目标时，两组同事务关闭，必要时补建零量空组。
+
+OQC 以 DMC+CNC+LOGO 已知合格量为可用上限。两支路关闭且合并工序合格数齐全后，按其最终合格产出确定分档阈值。OQC 的有效单据表头总数齐全，且累计达到或超过阈值时自动关闭。累计仍受可用量及订单批次数量限制。全部走量测时目标为零，OQC 可跳过建组，已建空组可自动关闭。 [OQC 阈值表](requirements.md#31-分次填报与提前流转)
 
 数量更正、取消和组状态操作会重算受影响的工序。后序超限时整次操作回滚。原自动关闭条件失效时重新开放相关组。抽检按工序标签独立保存和统计，适用独立发号和人员候选规则。
+
+### 7.2.2 单据缺陷数量校验
+
+除量测工序外，正常检验和抽检的新建、批量新建，以及更改检验总数、合格品数或提交明细数组的保存，均以合并后的整张单据校验。若 `counts.total_qty - counts.qualified_qty` 为正，所有明细行的凹面、凸面和双面缺陷格中已录入的正数之和须不小于该差值。允许同一片计入多个缺陷，`counts.defect_qty` 不参与本次比较。总数或合格数未知时暂缓比较。量测工序跳过此项比较。
+
+不足时返回 422 `validation_failed`，`details.reason=insufficient_defect_qty`，`path` 为 `content.lines` 或 `patch.lines`，`required_defect_qty` 和 `recorded_defect_qty` 分别为所需及已录入的数量。批量另返回从 0 开始的失败项 `index`，整批回滚。历史原值及未改动这些字段的旧单更正沿用现有规则。
 
 ### 7.3 PATCH /submissions/{id}
 
 正文为 `{expected_version,patch,reason?,operation_group_id?}`。`patch` 是内容补丁，仅归组时可省略。`reason` 可空，记录本次更正说明。
 
 ```json
-{"expected_version":1,"patch":{"counts":{"qualified_qty":380,"defect_qty":20},"remark":"核对纸单后更正"},"reason":"纠正计数"}
+{"expected_version":1,"patch":{"counts":{"qualified_qty":380,"defect_qty":20},"lines":[{"seq":1,"defects":{"prick":{"concave":20}}}],"remark":"核对纸单后更正"},"reason":"纠正计数"}
 ```
 
 200返回Detail，单据version+1、新内容revision_no+1/current_revision_id更新，保存立即生效。未提字段保持，旧内容可查；不存在修订草稿和publish动作。
@@ -615,9 +631,11 @@ data除分页字段外含unknown_day_count，指满足其他非时间条件但�
 
 筛选、排序及分页参数同 `GET /submissions`。省略 `all` 或传 `all=false` 时导出指定页。传 `all=true` 时保留筛选和排序，忽略 `page` 和 `page_size`，导出全部匹配单据。`-all` 是同义参数，不能与 `all` 同时传入。只传参数名（如 `?-all`）等同于 `true`。200 直接返回 XLSX 附件 `submissions.xlsx`。
 
-按工序和检验类型分工作表。同一工序包含两类记录时，表名附加“正常”或“抽检”。未归组记录单独分表。第 1–2 行为汇总表头和总计，第 3 行留空，第 4 行为明细表头，第 5 行起每条匹配单据占一行。表头依次为表单号、样品型号、订单批次号、检验批次、检验时间、检验总数、合格品、不合格品、各不良项目、批次号来源和备注。编号按文本写入，来源为“自动”或“历史”。备注取当前版本的 `content.remark`，缺失时留空，总计行的来源及备注留空。表头和数据行使用深绿和浅绿底色，内容居中。无匹配数据时返回“无匹配数据”工作表。
+每个工序一个以工序名称命名的工作表，正常检验和抽检共用该工序工作表。表内按表单号分区，表单区之间空一行。每区先写一行表单表头及一行表单汇总，紧接着逐个写入该表单的订单批次。每个订单批次先写一行批次表头及一行批次汇总，下一行是该批次共用的填报表头，此后每条填报单据占一行。表单区和批次区按匹配单据中首次出现的顺序排列，批次内明细沿用列表顺序。未归组记录单独放在“未归组”工作表，汇总后直接写填报表头和明细。无匹配数据时返回“无匹配数据”工作表。
 
-样品型号取表单登记的完整图纸原文，缺失时取单据的样品原文。检验时间按单据录入精度显示，日期为 `YYYY-MM-DD`，时点为 UTC 秒精度，未录入时留空，总计行填 `-`。检验总数、合格品、不合格品取单据表头计数，缺失时留空。37 个不良项目各占一列，包含 `CNC缺陷` 和 `DMC`。每列合计凹面、凸面和双面已录入的数量，未知留空，明确填入的零显示为 0。`DMC+CNC+LOGO` 使用独立工作表。总计和明细使用同一批导出数据。
+三级表头仅首列不同，依次为“表单号”“订单批次号”“填报批次”，编号按文本写入。其余列依次为样品型号、检验时间、检验总数、合格品、不合格品、各不良项目、检验类型、批次号来源和备注。填报明细中检验类型为“正常检验”或“抽检”，批次号来源为“自动”或“历史”，备注取当前版本的 `content.remark`。汇总行的这三列留空。表头和汇总行分别使用旧版绿色与浅绿色底色，填报明细行无底色，内容居中。
+
+样品型号取表单登记的完整图纸原文，单据明细缺失时取单据的样品原文。检验时间按单据录入精度显示，日期为 `YYYY-MM-DD`，时点为 UTC 秒精度，未录入时留空，汇总行填 `-`。检验总数、合格品、不合格品取单据表头计数，缺失时留空。37 个不良项目各占一列，包含 `CNC缺陷` 和 `DMC`。每列合计凹面、凸面和双面已录入的数量，未知留空，明确填入的零显示为 0。表单汇总、批次汇总和明细均使用本次导出的单据，当前页导出时只统计该页的数据。
 
 ### 7.8 历史与差异
 

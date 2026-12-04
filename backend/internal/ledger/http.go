@@ -23,10 +23,12 @@ func Register(g *gin.RouterGroup, db *sqlx.DB) {
 	g.POST("/form-registrations", h.createRegistration)
 	g.GET("/form-registrations/:id", h.registration)
 	g.PATCH("/form-registrations/:id", h.updateRegistration)
+	g.POST("/form-registrations/:id/archive", h.archiveRegistration)
 	g.POST("/form-registrations/:id/order-batches", h.createOrderBatch)
 	g.GET("/order-batches", h.lots)
 	g.GET("/order-batches/:id", h.lot)
 	g.PATCH("/order-batches/:id", h.updateOrderBatch)
+	g.POST("/order-batches/:id/archive", h.archiveOrderBatch)
 	g.GET("/dict/sample-types", h.sampleTypes)
 	g.GET("/inspection-operations/:operation_id/person-candidates", h.personCandidates)
 	g.POST("/inspection-operations/:operation_id/person-candidates", h.createPersonCandidate)
@@ -347,10 +349,14 @@ func (h HTTP) lot(c *gin.Context) {
 	})
 }
 func (h HTTP) lots(c *gin.Context) {
-	if !query(c, "page", "page_size", "form_registration_id", "shared_form_no", "keyword", "sample_identity", "include_status") {
+	if !query(c, "page", "page_size", "form_registration_id", "shared_form_no", "keyword", "sample_identity", "include_status", "include_archived") {
 		return
 	}
 	withStatus, ok := statusRequested(c)
+	if !ok {
+		return
+	}
+	withArchived, ok := boolQuery(c, "include_archived")
 	if !ok {
 		return
 	}
@@ -361,6 +367,9 @@ func (h HTTP) lots(c *gin.Context) {
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
 		where := " WHERE 1=1"
+		if !withArchived {
+			where += " AND p.archived_at IS NULL"
+		}
 		args := []any{}
 		if c.Request.URL.Query().Has("form_registration_id") {
 			where += " AND p.form_registration_id=?"

@@ -171,4 +171,9 @@ func TestUpgradeFromFifteenScopesPersonCandidates(t *testing.T) {
 	if err := db.Get(&number, `SELECT order_batch_no FROM product_lots WHERE id='order'`); err != nil || number != "1" {
 		t.Fatal("candidate migration altered saved orders", number, err)
 	}
+	var active bool
+	if err := db.Get(&active, `SELECT f.archived_at IS NULL AND p.archived_at IS NULL
+		FROM product_lots p JOIN form_registrations f ON f.id=p.form_registration_id WHERE p.id='order'`); err != nil || !active {
+		t.Fatal("existing registrations should remain unarchived", err)
+	}
 }

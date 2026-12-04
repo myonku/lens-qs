@@ -117,7 +117,7 @@ func count(t *testing.T, db *sqlx.DB, table string) int {
 	return n
 }
 
-const paper = `{"paper_unit_text":"片","sample_raw":"  原始 型号  ","paper_inspector":"纸面甲","counts":{"total_qty":100,"qualified_qty":96,"defect_qty":4},"lines":[{"seq":1,"total_qty":90,"qualified_qty":85,"defect_qty":5}]}`
+const paper = `{"paper_unit_text":"片","sample_raw":"  原始 型号  ","paper_inspector":"纸面甲","counts":{"total_qty":100,"qualified_qty":96,"defect_qty":4},"lines":[{"seq":1,"total_qty":90,"qualified_qty":85,"defect_qty":5,"defects":{"prick":{"concave":4}}}]}`
 
 func TestG1IndependentGroupsHeaderAndLoss(t *testing.T) {
 	f := newFixture(t)
@@ -132,7 +132,7 @@ func TestG1IndependentGroupsHeaderAndLoss(t *testing.T) {
 	if e != nil || len(set) != 1 {
 		t.Fatal(set, e)
 	}
-	newer := f.save(SaveInput{ID: d.Submission.ID, ExpectedVersion: 1, Patch: []byte(`{"lines":[{"seq":2,"total_qty":7}]}`)})
+	newer := f.save(SaveInput{ID: d.Submission.ID, ExpectedVersion: 1, Patch: []byte(`{"lines":[{"seq":2,"total_qty":7,"defects":{"prick":{"concave":4}}}]}`)})
 	if *newer.Revision.Content.Counts.Total != 100 || newer.Revision.No != 2 {
 		t.Fatal(newer)
 	}

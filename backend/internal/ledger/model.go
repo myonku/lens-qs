@@ -265,6 +265,31 @@ func (c *Content) Validate(kind string) error {
 	}
 	return nil
 }
+func (c Content) validateDefectCoverage(prefix string) error {
+	if c.Counts.Total == nil || c.Counts.Qualified == nil || *c.Counts.Total <= *c.Counts.Qualified {
+		return nil
+	}
+	required := *c.Counts.Total - *c.Counts.Qualified
+	var recorded int64
+	for _, line := range c.Lines {
+		for _, cell := range line.Defects {
+			for _, n := range []*int64{cell.Concave, cell.Convex, cell.Both} {
+				if n == nil || *n == 0 {
+					continue
+				}
+				if *n >= required-recorded {
+					return nil
+				}
+				recorded += *n
+			}
+		}
+	}
+	return httpx.Validation("已录入缺陷数量合计不得小于检验总数减去合格品数", map[string]any{
+		"reason": "insufficient_defect_qty", "path": prefix + "lines",
+		"required_defect_qty": required, "recorded_defect_qty": recorded,
+	})
+}
+
 func Add(a, b int64) (int64, error) {
 	if b < 0 || a < 0 || a > MaxQuantity-b {
 		return 0, invalid("quantity_overflow", "quantity")

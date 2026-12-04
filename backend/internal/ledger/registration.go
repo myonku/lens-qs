@@ -28,29 +28,31 @@ type registrationSample struct {
 
 type FormRegistration struct {
 	registrationSample
-	ID               string `db:"id" json:"form_registration_id"`
-	TotalQty         int64  `db:"form_total_qty" json:"form_total_qty"`
-	AllocatedQty     int64  `db:"allocated_qty" json:"allocated_qty"`
-	RemainingQty     int64  `db:"-" json:"remaining_qty"`
-	AllocationStatus string `db:"-" json:"allocation_status"`
-	BatchCounter     string `db:"order_batch_counter" json:"-"`
-	Version          int64  `db:"version" json:"version"`
-	CreatedBy        string `db:"created_by" json:"created_by"`
-	CreatedAt        string `db:"created_at" json:"created_at"`
+	ID               string  `db:"id" json:"form_registration_id"`
+	TotalQty         int64   `db:"form_total_qty" json:"form_total_qty"`
+	AllocatedQty     int64   `db:"allocated_qty" json:"allocated_qty"`
+	RemainingQty     int64   `db:"-" json:"remaining_qty"`
+	AllocationStatus string  `db:"-" json:"allocation_status"`
+	BatchCounter     string  `db:"order_batch_counter" json:"-"`
+	Version          int64   `db:"version" json:"version"`
+	ArchivedAt       *string `db:"archived_at" json:"archived_at"`
+	CreatedBy        string  `db:"created_by" json:"created_by"`
+	CreatedAt        string  `db:"created_at" json:"created_at"`
 
 	InspectionStatus *formInspectionStatus `db:"-" json:"inspection_status,omitempty"`
 }
 
 type ProductLot struct {
 	registrationSample
-	ID             string `db:"id" json:"order_batch_id"`
-	RegistrationID string `db:"form_registration_id" json:"form_registration_id"`
-	OrderBatchNo   string `db:"order_batch_no" json:"order_batch_no"`
-	Quantity       int64  `db:"order_batch_qty" json:"order_batch_qty"`
-	RouteVersion   int    `db:"normal_route_version" json:"-"`
-	Version        int64  `db:"version" json:"version"`
-	CreatedBy      string `db:"created_by" json:"created_by"`
-	CreatedAt      string `db:"created_at" json:"created_at"`
+	ID             string  `db:"id" json:"order_batch_id"`
+	RegistrationID string  `db:"form_registration_id" json:"form_registration_id"`
+	OrderBatchNo   string  `db:"order_batch_no" json:"order_batch_no"`
+	Quantity       int64   `db:"order_batch_qty" json:"order_batch_qty"`
+	RouteVersion   int     `db:"normal_route_version" json:"-"`
+	Version        int64   `db:"version" json:"version"`
+	ArchivedAt     *string `db:"archived_at" json:"archived_at"`
+	CreatedBy      string  `db:"created_by" json:"created_by"`
+	CreatedAt      string  `db:"created_at" json:"created_at"`
 
 	InspectionStatus *batchInspectionStatus `db:"-" json:"inspection_status,omitempty"`
 }
@@ -59,7 +61,7 @@ const sampleTypeJoin = ` JOIN sample_types t ON t.id=f.sample_type_id`
 const registrationSampleColumns = `f.shared_form_no,f.sample_type_id,t.seq_no AS sample_type_seq_no,
 	t.drawing_no AS sample_identity,f.sample_raw,f.sample_project,t.sample_model,t.sample_spec,t.sample_size,t.sample_side`
 const registrationTable = ` FROM form_registrations f` + sampleTypeJoin
-const registrationColumns = `f.id,f.form_total_qty,f.order_batch_counter,f.version,f.created_by,f.created_at,
+const registrationColumns = `f.id,f.form_total_qty,f.order_batch_counter,f.version,f.archived_at,f.created_by,f.created_at,
 	CAST(COALESCE((SELECT SUM(p.order_batch_qty) FROM product_lots p WHERE p.form_registration_id=f.id),0) AS BIGINT) AS allocated_qty,
 	` + registrationSampleColumns
 const lotColumns = `p.*,` + registrationSampleColumns
@@ -201,10 +203,14 @@ func (h HTTP) registration(c *gin.Context) {
 }
 
 func (h HTTP) registrations(c *gin.Context) {
-	if !query(c, "page", "page_size", "shared_form_no", "keyword", "include_status") {
+	if !query(c, "page", "page_size", "shared_form_no", "keyword", "include_status", "include_archived") {
 		return
 	}
 	withStatus, ok := statusRequested(c)
+	if !ok {
+		return
+	}
+	withArchived, ok := boolQuery(c, "include_archived")
 	if !ok {
 		return
 	}
@@ -215,6 +221,9 @@ func (h HTTP) registrations(c *gin.Context) {
 	}
 	h.read(c, func(ctx context.Context, q store.Reader, _ store.Snapshot) (any, error) {
 		where := " WHERE 1=1"
+		if !withArchived {
+			where += " AND f.archived_at IS NULL"
+		}
 		args := []any{}
 		for _, name := range []string{"shared_form_no", "keyword"} {
 			if value := strings.TrimSpace(c.Query(name)); value != "" {
@@ -291,6 +300,9 @@ func (r *Repository) saveRegistration(formID string, expected int64, in registra
 		form, err = getRegistration(w.Context, w, formID)
 		if err != nil {
 			return form, err
+		}
+		if form.ArchivedAt != nil {
+			return form, archivedConflict("form_registration", form.ID)
 		}
 		if err = checkRegistrationEdit(formID, form.Version, expected, in.Reason); err != nil {
 			return form, err

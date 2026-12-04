@@ -47,6 +47,7 @@ type quantityBasis struct {
 	linked          *normalStep
 	quantities      operationQuantities
 	available       int64
+	target          int64
 	final           bool
 	zeroOK          bool
 	emptyPreviousOK bool
@@ -75,17 +76,42 @@ func (route normalRoute) basis(step *normalStep) quantityBasis {
 			b.final = b.final && p.active > 0
 		}
 	}
+	b.target = b.available
+	if step.Code == oqcCode && b.previous != nil && b.previous.Code == combinedCode {
+		b.target = oqcCompletionTarget(b.available)
+	}
 	return b
+}
+
+func oqcCompletionTarget(qualified int64) int64 {
+	switch {
+	case qualified <= 100:
+		return qualified
+	case qualified <= 1_200:
+		return 100
+	case qualified <= 3_200:
+		return 125
+	case qualified <= 10_000:
+		return 200
+	case qualified <= 35_000:
+		return 315
+	case qualified <= 150_000:
+		return 500
+	case qualified <= 500_000:
+		return 800
+	default:
+		return 1_250
+	}
 }
 
 func (b quantityBasis) canCloseManually() bool {
 	q := b.quantities
-	return b.previous != nil && b.final && q.active > 0 && q.allTotalsKnown() && q.total < b.available
+	return b.previous != nil && b.final && q.active > 0 && q.allTotalsKnown() && q.total < b.target
 }
 
 func (b quantityBasis) canCloseAutomatically() bool {
 	q := b.quantities
-	return b.final && q.allTotalsKnown() && q.total == b.available && (q.active > 0 || b.zeroOK)
+	return b.final && q.allTotalsKnown() && q.total >= b.target && q.total <= b.available && (q.active > 0 || b.zeroOK)
 }
 
 type Completion struct {
@@ -105,13 +131,15 @@ func (route normalRoute) completion(group Group) *Completion {
 		return nil
 	}
 	b := route.basis(step)
+	writable := route.lot.ArchivedAt == nil
 	c := &Completion{
 		AvailableQty: b.available, RecordedQty: b.quantities.total,
 		PendingTotalCount: b.quantities.active - b.quantities.totalsKnown,
-		CanClose:          group.State == "OPEN" && b.canCloseManually(), CanReopen: group.CloseKind == "MANUAL",
+		CanClose:          writable && group.State == "OPEN" && b.canCloseManually(),
+		CanReopen:         writable && group.CloseKind == "MANUAL",
 	}
 	if b.final {
-		c.TargetQty = &b.available
+		c.TargetQty = &b.target
 	}
 	if b.linked != nil {
 		c.LinkedOperationID, c.LinkedOperationGroupID = &b.linked.ID, b.linked.groupID()

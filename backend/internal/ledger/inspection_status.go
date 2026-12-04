@@ -60,14 +60,18 @@ type formInspectionStatus struct {
 }
 
 func statusRequested(c *gin.Context) (bool, bool) {
-	value, present := c.GetQuery("include_status")
+	return boolQuery(c, "include_status")
+}
+
+func boolQuery(c *gin.Context, name string) (bool, bool) {
+	value, present := c.GetQuery(name)
 	if !present || value == "false" {
 		return false, true
 	}
 	if value == "true" {
 		return true, true
 	}
-	httpx.Fail(c, httpx.BadRequest("include_status 只能为 true 或 false"))
+	httpx.Fail(c, httpx.BadRequest(name+" 只能为 true 或 false"))
 	return false, false
 }
 

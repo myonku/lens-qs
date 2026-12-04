@@ -214,6 +214,9 @@ func (r *Repository) CreateGroup(lotID, operationID string, echo registrationEch
 	if e != nil {
 		return Group{}, e
 	}
+	if lot.ArchivedAt != nil {
+		return Group{}, archivedConflict("order_batch", lot.ID)
+	}
 	if e = lot.checkEcho(echo, "", lot.RegistrationID); e != nil {
 		return Group{}, e
 	}
@@ -284,8 +287,13 @@ func (r *Repository) ensureNormalGroup(lotID string, step *normalStep) error {
 	return err
 }
 func (r *Repository) group(id string) (Group, error) {
-	var g Group
-	e := r.w.GetContext(r.w.Context, &g, r.w.Rebind(`SELECT * FROM operation_groups WHERE id=?`), id)
+	var row struct {
+		Group
+		ArchivedAt *string `db:"archived_at"`
+	}
+	e := r.w.GetContext(r.w.Context, &row, r.w.Rebind(`SELECT g.*,p.archived_at FROM operation_groups g
+		JOIN product_lots p ON p.id=g.product_lot_id WHERE g.id=?`), id)
+	g := row.Group
 	if e == sql.ErrNoRows {
 		return g, httpx.NotFound("group")
 	}
@@ -295,7 +303,13 @@ func (r *Repository) group(id string) (Group, error) {
 	if g.Kind != r.w.Actor.Kind {
 		return g, typeForbidden(r.w.Actor.Kind, g.Kind)
 	}
-	return g, r.checkOperation(g.OperationID)
+	if e = r.checkOperation(g.OperationID); e != nil {
+		return g, e
+	}
+	if row.ArchivedAt != nil {
+		return g, archivedConflict("order_batch", g.LotID)
+	}
+	return g, nil
 }
 
 func (r *Repository) checkOperation(operationID string) error {
@@ -458,6 +472,14 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 	if create {
 		prefix = "content."
 	}
+	_, linesProvided := patchObject["lines"]
+	totalChanged := !sameValue(content.Counts.Total, base.Counts.Total)
+	qualifiedChanged := !sameValue(content.Counts.Qualified, base.Counts.Qualified)
+	if group.OperationCode != measureCode && (create || linesProvided || totalChanged || qualifiedChanged) {
+		if e = content.validateDefectCoverage(prefix); e != nil {
+			return Detail{}, e
+		}
+	}
 	if e = lot.checkEcho(echo, prefix, lot.RegistrationID); e != nil {
 		return Detail{}, e
 	}
@@ -496,8 +518,7 @@ func (r *Repository) Save(in SaveInput) (Detail, error) {
 		return Detail{}, e
 	}
 	rev = output[0]
-	totalChanged := !sameValue(content.Counts.Total, base.Counts.Total)
-	quantitiesChanged := bindGroup || totalChanged || !sameValue(content.Counts.Qualified, base.Counts.Qualified)
+	quantitiesChanged := bindGroup || totalChanged || qualifiedChanged
 	if e = r.submissionChanged(group, lot, quantitiesChanged, totalChanged, bindGroup); e != nil {
 		return Detail{}, e
 	}

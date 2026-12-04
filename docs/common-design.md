@@ -141,7 +141,7 @@ CORS 只允许配置的来源；携带凭据不能使用通配来源。允许 Au
 | users | id,username,display_name,employee_no,department,password_hash,is_admin,is_read_only,account_type,status,failed_attempts,locked_until,last_login_at,created_at,updated_at | username唯一；非空employee_no唯一；is_read_only 默认 0；account_type/status枚举；历史引用不级联删除 |
 | sessions | id,user_id,token_hash,created_at,last_seen_at,expires_at,revoked_at,ip,user_agent | token_hash唯一；user_id+revoked_at索引；用户FK；仅令牌哈希落库 |
 | dict_items | id,category,code,label,sort_no,active,meta_json,created_at,updated_at | category+code唯一；category+active+sort_no索引；meta为合法JSON对象/null |
-| person_candidates | id,operation_id,field,combination_key,text,frozen | 工序 ID、字段、组合键联合唯一，冻结状态默认 0 |
+| person_candidates | id,operation_id,inspection_kind,field,combination_key,text,frozen | 工序 ID、检验类型、字段、组合键联合唯一。组合键基于去重后的姓名，冻结状态默认 0 |
 | measurement_units | id,code,name | 固定PIECE/片，应用只读；不存部门或组织 |
 | sample_drawings | id,seq_no,drawing_no,project_code,model_code,spec_code,size_code,side_code,class_code,is_rx,active,note,created_at,updated_at | drawing_no唯一；非空seq_no唯一；维度复合索引；is_rx可空 |
 | sample_parse_cache | id,normalized_key,raw_sample,parsed_json,verified,verified_by,verified_at,dictionary_version,parser_version,created_at,updated_at | normalized_key唯一；人工确认人可空；辅助缓存可重建，不能反向更新检验版本 |

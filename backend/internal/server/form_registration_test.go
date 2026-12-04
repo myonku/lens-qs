@@ -224,7 +224,7 @@ func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T)
 	cancelled := f.save(normal.ID, `{"paper_inspected_date":"2026-11-05"}`)
 	tested := f.save(normal.ID, record)
 	var sampled ledger.Detail
-	decode(t, f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{"paper_inspected_date":"2026-11-05","counts":{"total_qty":20,"qualified_qty":18}}}`, sampling.ID), f.sampling, "sampled", 201).Data, &sampled)
+	decode(t, f.request("POST", "/api/v2/submissions", fmt.Sprintf(`{"operation_group_id":%q,"content":{"paper_inspected_date":"2026-11-05","counts":{"total_qty":20,"qualified_qty":18},"lines":[{"seq":1,"defects":{"prick":{"concave":2}}}]}}`, sampling.ID), f.sampling, "sampled", 201).Data, &sampled)
 	f.call("POST", "/submissions/"+cancelled.Submission.ID+"/cancel", `{"expected_version":1,"reason":"作废"}`, 200)
 
 	reportPath := "/reports/product-lots/" + lot.ID + "?inspection_kind=ALL"
@@ -339,15 +339,29 @@ func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T)
 		t.Fatal(err)
 	}
 	defer book.Close()
-	for label, rows := range map[string]int{normal.OperationLabel + " 正常": 2, sampling.OperationLabel + " 抽检": 1} {
-		for i := 5; i < 5+rows; i++ {
-			for col, want := range map[string]string{"A": form, "B": drawing06, "C": lot.OrderBatchNo} {
-				cell := fmt.Sprintf("%s%d", col, i)
-				if got, err := book.GetCellValue(label, cell); err != nil || got != want {
-					t.Fatalf("export %s!%s = %q, want %q: %v", label, cell, got, want, err)
-				}
-			}
+	if sheets := book.GetSheetList(); !slices.Equal(sheets, []string{normal.OperationLabel}) {
+		t.Fatalf("both inspection types should share one operation sheet: %v", sheets)
+	}
+	rows, err := book.GetRows(normal.OperationLabel)
+	if err != nil || len(rows) != 8 || rows[1][0] != form || rows[3][0] != lot.OrderBatchNo {
+		t.Fatalf("unexpected corrected export: %v (%v)", rows, err)
+	}
+	if rows[1][1] != drawing06 || rows[3][1] != drawing06 {
+		t.Fatal("corrected drawing missing from summaries")
+	}
+	kindCol := slices.Index(rows[4], "检验类型")
+	if kindCol < 0 {
+		t.Fatal("inspection type missing from detail header")
+	}
+	kinds := make(map[string]int)
+	for _, row := range rows[5:] {
+		if row[1] != drawing06 {
+			t.Fatalf("corrected drawing missing from detail: %v", row)
 		}
+		kinds[row[kindCol]]++
+	}
+	if kinds["正常检验"] != 2 || kinds["抽检"] != 1 {
+		t.Fatalf("unexpected detail inspection types: %v", kinds)
 	}
 	var afterWork struct{ Items []json.RawMessage }
 	decode(t, f.call("GET", workload, "", 200).Data, &afterWork)
@@ -366,7 +380,7 @@ func TestFormRegistrationCorrectionAcrossCurrentAndHistoricalViews(t *testing.T)
 	if len(audit.Items) != 3 || audit.Items[0].Action != "update" || audit.Items[0].Actor == "" || audit.Items[0].Actor == f.uid || audit.Items[0].Time == "" || audit.Items[0].Reason != "核对登记" || audit.Items[0].Before.Version != 2 || audit.Items[0].Before.SharedFormNo != lot.SharedFormNo || audit.Items[0].After.Version != 3 || audit.Items[0].After.SharedFormNo != form || audit.Items[1].Action != "allocation_changed" {
 		t.Fatal("registration audit was not recorded independently", audit)
 	}
-	f.call("PATCH", "/submissions/"+tested.Submission.ID, `{"expected_version":1,"patch":{"counts":{"qualified_qty":92},"remark":"后续更正"}}`, 200)
+	f.call("PATCH", "/submissions/"+tested.Submission.ID, `{"expected_version":1,"patch":{"counts":{"qualified_qty":92},"lines":[{"seq":1,"defects":{"prick":{"concave":8}}}],"remark":"后续更正"}}`, 200)
 	if after := f.call("GET", priorPath, "", 200).Data; !bytes.Equal(after, before) {
 		t.Fatal("later registration and content updates changed a historical snapshot")
 	}
@@ -387,7 +401,7 @@ func TestOrderBatchQuantityLimitsAndAtomicRollback(t *testing.T) {
 	orderPath := "/order-batches/" + lot.ID
 	f.call("PATCH", orderPath, `{"expected_version":1,"reason":"更新空组的订单批量","order_batch_qty":100}`, 200)
 	item := func(group string, total, qualified int) string {
-		return fmt.Sprintf(`{"operation_group_id":%q,"content":{"counts":{"total_qty":%d,"qualified_qty":%d}}}`, group, total, qualified)
+		return fmt.Sprintf(`{"operation_group_id":%q,"content":%s}`, group, qtyContent(total, qualified))
 	}
 	batch := func(first, second string) string { return `{"items":[` + first + `,` + second + `]}` }
 	counts := func() []int {
@@ -457,7 +471,7 @@ func TestOrderBatchQuantityLimitsAndAtomicRollback(t *testing.T) {
 	requireReason(t, f.call("POST", upstreamCancel, `{"expected_version":1,"reason":"释放累计量"}`, 422), "total_qty_exceeds_previous_operation_qualified_qty")
 	f.call("POST", "/submissions/"+nextRecord.Submission.ID+"/cancel", `{"expected_version":1,"reason":"后序先撤销"}`, 200)
 	f.call("POST", upstreamCancel, `{"expected_version":1,"reason":"释放累计量"}`, 200)
-	f.call("PATCH", pendingPath, `{"expected_version":2,"patch":{"counts":{"total_qty":60}}}`, 200)
+	f.call("PATCH", pendingPath, `{"expected_version":2,"patch":{"counts":{"total_qty":60},"lines":[{"seq":1,"defects":{"prick":{"concave":60}}}]}}`, 200)
 
 	zero := f.register("QS-ZERO", sample05, 0)
 	zeroGroup := f.group(zero.ID, a, f.token)

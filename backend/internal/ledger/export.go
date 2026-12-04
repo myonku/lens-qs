@@ -17,8 +17,10 @@ type exportRecord struct {
 	OperationID    string  `db:"operation_id"`
 	OperationLabel string  `db:"operation_label"`
 	Kind           string  `db:"inspection_kind"`
+	FormID         string  `db:"form_id"`
 	FormNo         string  `db:"form_no"`
 	SampleIdentity string  `db:"sample_identity"`
+	OrderBatchID   string  `db:"order_batch_id"`
 	OrderBatchNo   *string `db:"order_batch_no"`
 	BatchNo        *string `db:"batch_no"`
 	BatchNoSource  string  `db:"batch_no_source"`
@@ -67,8 +69,10 @@ func (h HTTP) exportSubmissions(c *gin.Context) {
 			args = append(args, f.Size, (f.Page-1)*f.Size)
 		}
 		return q.SelectContext(ctx, &records, q.Rebind(`SELECT COALESCE(g.operation_id,'') operation_id,
-			COALESCE(g.operation_label,'未归组') operation_label, s.inspection_kind, COALESCE(f.shared_form_no,'') form_no,
-			COALESCE(t.drawing_no,'') sample_identity, p.order_batch_no, s.batch_no, s.batch_no_source, r.content_json`+joined+where+order), args...)
+			COALESCE(g.operation_label,'未归组') operation_label, s.inspection_kind,
+			COALESCE(f.id,'') form_id, COALESCE(f.shared_form_no,'') form_no,
+			COALESCE(t.drawing_no,'') sample_identity, COALESCE(p.id,'') order_batch_id,
+			p.order_batch_no, s.batch_no, s.batch_no_source, r.content_json`+joined+where+order), args...)
 	})
 	if err != nil {
 		httpx.Fail(c, store.StorageError(err))
@@ -98,15 +102,31 @@ func submissionWorkbook(records []exportRecord) (*excelize.File, error) {
 	return book, nil
 }
 
+func groupExportRecords(records []exportRecord, key func(exportRecord) string) [][]exportRecord {
+	var groups [][]exportRecord
+	indexes := make(map[string]int)
+	for _, record := range records {
+		value := key(record)
+		i, found := indexes[value]
+		if !found {
+			i = len(groups)
+			indexes[value] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], record)
+	}
+	return groups
+}
+
 func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 	if len(records) == 0 {
 		return book.SetSheetName("Sheet1", "无匹配数据")
 	}
-	headers := []string{"表单号", "样品型号", "订单批次号", "检验批次", "检验时间", "检验总数", "合格品", "不合格品"}
+	headers := []string{"订单批次号", "样品型号", "检验时间", "检验总数", "合格品", "不合格品"}
 	for _, defect := range formfields.DefectGroups {
 		headers = append(headers, defect.Label)
 	}
-	headers = append(headers, "批次号来源", "备注")
+	headers = append(headers, "检验类型", "批次号来源", "备注")
 	lastCol, err := excelize.ColumnNumberToName(len(headers))
 	if err != nil {
 		return err
@@ -120,37 +140,21 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 	if err != nil {
 		return err
 	}
-	dataStyle, err := book.NewStyle(&excelize.Style{
+	summaryStyle, err := book.NewStyle(&excelize.Style{
 		Alignment: alignment,
 		Fill:      excelize.Fill{Type: "pattern", Color: []string{"C9E4B4"}, Pattern: 1},
 	})
 	if err != nil {
 		return err
 	}
-	type sheetKey struct{ operationID, kind string }
-	groups := map[sheetKey][]exportRecord{}
-	sheetsPerOperation := map[string]int{}
-	var order []sheetKey
-	for _, record := range records {
-		key := sheetKey{record.OperationID, record.Kind}
-		if _, ok := groups[key]; !ok {
-			order = append(order, key)
-			sheetsPerOperation[key.operationID]++
-		}
-		groups[key] = append(groups[key], record)
+	detailStyle, err := book.NewStyle(&excelize.Style{Alignment: alignment})
+	if err != nil {
+		return err
 	}
+	groups := groupExportRecords(records, func(record exportRecord) string { return record.OperationID })
 	used := map[string]bool{}
-	for i, key := range order {
-		group := groups[key]
-		label := group[0].OperationLabel
-		if sheetsPerOperation[key.operationID] > 1 {
-			if key.kind == "NORMAL" {
-				label += " 正常"
-			} else {
-				label += " 抽检"
-			}
-		}
-		sheet := exportSheetName(label, used)
+	for i, group := range groups {
+		sheet := exportSheetName(group[0].OperationLabel, used)
 		var err error
 		if i == 0 {
 			err = book.SetSheetName("Sheet1", sheet)
@@ -169,7 +173,7 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 			switch name {
 			case "B":
 				width = max(width, 26)
-			case "E":
+			case "C":
 				width = max(width, 24)
 			case lastCol:
 				width = max(width, 36)
@@ -178,16 +182,23 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 				return err
 			}
 		}
-		for _, row := range []int{1, 4} {
+		row := 1
+		writeRow := func(values any, style int) error {
 			start := fmt.Sprintf("A%d", row)
-			if err := book.SetSheetRow(sheet, start, &headers); err != nil {
+			if err := book.SetSheetRow(sheet, start, values); err != nil {
 				return err
 			}
-			if err := book.SetCellStyle(sheet, start, fmt.Sprintf("%s%d", lastCol, row), headerStyle); err != nil {
+			if err := book.SetCellStyle(sheet, start, fmt.Sprintf("%s%d", lastCol, row), style); err != nil {
 				return err
 			}
+			row++
+			return nil
 		}
-		writeDataRow := func(row int, identity []any, contents []Content, source, remark string) error {
+		writeHeader := func(label string) error {
+			headers[0] = label
+			return writeRow(&headers, headerStyle)
+		}
+		writeDataRow := func(identity []any, contents []Content, kind, source, remark string, style int) error {
 			counts, err := AggregateCounts(contents)
 			if err != nil {
 				return err
@@ -198,44 +209,80 @@ func fillSubmissionWorkbook(book *excelize.File, records []exportRecord) error {
 			}
 			values := append(identity, cellQuantity(counts.Total.Value), cellQuantity(counts.Qualified.Value), cellQuantity(counts.Defect.Value))
 			values = append(values, defects...)
-			values = append(values, source, remark)
-			return book.SetSheetRow(sheet, fmt.Sprintf("A%d", row), &values)
+			values = append(values, kind, source, remark)
+			return writeRow(&values, style)
 		}
-		contents := make([]Content, len(group))
-		for j, record := range group {
-			rev, err := (revisionRow{Content: record.ContentJSON}).revision()
-			if err != nil {
+		writeSummary := func(label, number, model string, contents []Content) error {
+			if err := writeHeader(label); err != nil {
 				return err
 			}
-			contents[j] = rev.Content
+			return writeDataRow([]any{number, model, "-"}, contents, "", "", "", summaryStyle)
 		}
-		if err := writeDataRow(2, []any{"总计", "-", "-", "-", "-"}, contents, "", ""); err != nil {
-			return err
-		}
-		for j, record := range group {
-			content := contents[j]
-			model := record.SampleIdentity
-			if model == "" {
-				model = cellText(content.SampleRaw)
-			}
-			inspected := content.InspectedAt
-			if inspected == nil {
-				inspected = content.InspectedDate
-			}
-			identity := []any{record.FormNo, model, cellText(record.OrderBatchNo), cellText(record.BatchNo), cellText(inspected)}
-			source := "历史"
-			if record.BatchNoSource == "AUTO" {
-				source = "自动"
-			}
-			if err := writeDataRow(5+j, identity, contents[j:j+1], source, cellText(content.Remark)); err != nil {
+		writeDetails := func(batch []exportRecord, contents []Content) error {
+			if err := writeHeader("填报批次"); err != nil {
 				return err
 			}
+			for j, record := range batch {
+				content := contents[j]
+				model := record.SampleIdentity
+				if model == "" {
+					model = cellText(content.SampleRaw)
+				}
+				inspected := content.InspectedAt
+				if inspected == nil {
+					inspected = content.InspectedDate
+				}
+				source := "历史"
+				if record.BatchNoSource == "AUTO" {
+					source = "自动"
+				}
+				kind := "正常检验"
+				if record.Kind == "SAMPLING" {
+					kind = "抽检"
+				}
+				identity := []any{cellText(record.BatchNo), model, cellText(inspected)}
+				if err := writeDataRow(identity, contents[j:j+1], kind, source, cellText(content.Remark), detailStyle); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
-		if err := book.SetCellStyle(sheet, "A2", lastCol+"2", dataStyle); err != nil {
-			return err
-		}
-		if err := book.SetCellStyle(sheet, "A5", fmt.Sprintf("%s%d", lastCol, 4+len(group)), dataStyle); err != nil {
-			return err
+		forms := groupExportRecords(group, func(record exportRecord) string { return record.FormID })
+		for formIndex, form := range forms {
+			if formIndex > 0 {
+				row++
+			}
+			batches := groupExportRecords(form, func(record exportRecord) string { return record.OrderBatchID })
+			contents := make([]Content, 0, len(form))
+			for _, batch := range batches {
+				for _, record := range batch {
+					rev, err := (revisionRow{Content: record.ContentJSON}).revision()
+					if err != nil {
+						return err
+					}
+					contents = append(contents, rev.Content)
+				}
+			}
+			formNo, model := form[0].FormNo, form[0].SampleIdentity
+			if form[0].FormID == "" {
+				formNo, model = "总计", "-"
+			}
+			if err := writeSummary("表单号", formNo, model, contents); err != nil {
+				return err
+			}
+			offset := 0
+			for _, batch := range batches {
+				batchContents := contents[offset : offset+len(batch)]
+				offset += len(batch)
+				if batch[0].OrderBatchID != "" {
+					if err := writeSummary("订单批次号", cellText(batch[0].OrderBatchNo), model, batchContents); err != nil {
+						return err
+					}
+				}
+				if err := writeDetails(batch, batchContents); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil

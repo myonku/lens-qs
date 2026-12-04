@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
 	"sync"
 	"testing"
@@ -53,11 +54,70 @@ func (f *apiFixture) lotGroups(lotID string) map[string]ledger.GroupDetail {
 }
 
 func qtyContent(total, qualified int) string {
-	return fmt.Sprintf(`{"counts":{"total_qty":%d,"qualified_qty":%d}}`, total, qualified)
+	return fmt.Sprintf(`{"counts":{"total_qty":%d,"qualified_qty":%d},"lines":[{"seq":1,"defects":{"prick":{"concave":%d}}}]}`, total, qualified, max(0, total-qualified))
 }
 
 func qtySubmission(group ledger.Group, total, qualified int) string {
 	return fmt.Sprintf(`{"operation_group_id":%q,"content":%s}`, group.ID, qtyContent(total, qualified))
+}
+
+func TestOQCClosesAtTieredTarget(t *testing.T) {
+	f := newAPI(t)
+	ops := f.measurementOperations()
+	lot := f.register("QS-OQC-TIERED", sample05, 1_250)
+	arc := f.group(lot.ID, ops[arcOperation], f.token)
+	f.save(arc.ID, qtyContent(1_250, 1_250))
+	combined := f.group(lot.ID, ops[combinedOperation], f.token)
+	oqc := f.group(lot.ID, ops[oqcOperation], f.token)
+	measure := f.group(lot.ID, ops[measureOperation], f.token)
+	output := f.save(combined.ID, qtyContent(1_240, 1_201))
+
+	check := func(state string, available, recorded int64, target *int64) {
+		t.Helper()
+		detail := f.readGroup(oqc)
+		p := detail.Completion
+		if detail.Group.State != state || (state == "CLOSED" && detail.Group.CloseKind != "AUTO") ||
+			p.AvailableQty != available || p.RecordedQty != recorded ||
+			(p.TargetQty == nil) != (target == nil) || (target != nil && *p.TargetQty != *target) {
+			t.Fatalf("unexpected OQC progress: %+v, completion %+v", detail.Group, p)
+		}
+	}
+	first := f.save(oqc.ID, qtyContent(124, 124))
+	check("OPEN", 1_201, 124, nil)
+	f.save(measure.ID, qtyContent(10, 10))
+	check("OPEN", 1_201, 124, new(int64(125)))
+	requireReason(t, f.call("POST", "/submissions", qtySubmission(oqc, 1_078, 1_078), 422), "total_qty_exceeds_previous_operation_qualified_qty")
+	last := f.save(oqc.ID, qtyContent(2, 2))
+	check("CLOSED", 1_201, 126, new(int64(125)))
+	requireReason(t, f.call("POST", "/submissions", qtySubmission(oqc, 1, 1), 409), "operation_group_closed")
+	reportPath := "/reports/product-lots/" + lot.ID
+	var report struct {
+		Groups  []ledger.ReportGroup
+		AsOf    string `json:"as_of"`
+		Through int64  `json:"through_event_id"`
+	}
+	decode(t, f.call("GET", reportPath, "", 200).Data, &report)
+	reportIndex := slices.IndexFunc(report.Groups, func(group ledger.ReportGroup) bool { return group.Group.ID == oqc.ID })
+	if reportIndex < 0 || *report.Groups[reportIndex].Completion.TargetQty != 125 ||
+		report.Groups[reportIndex].Completion.AvailableQty != 1_201 {
+		t.Fatal("report did not show the OQC target and cap separately", report)
+	}
+	snapshotPath := fmt.Sprintf("%s?as_of=%s&through_event_id=%d", reportPath, url.QueryEscape(report.AsOf), report.Through)
+	snapshot := f.call("GET", snapshotPath, "", 200).Data
+
+	f.call("POST", "/submissions/"+last.Submission.ID+"/cancel", `{"expected_version":1,"reason":"取消末笔"}`, 200)
+	check("OPEN", 1_201, 124, new(int64(125)))
+	f.call("PATCH", "/submissions/"+output.Submission.ID,
+		`{"expected_version":1,"patch":{"counts":{"qualified_qty":1200},"lines":[{"seq":1,"defects":{"prick":{"concave":40}}}]}}`, 200)
+	check("CLOSED", 1_200, 124, new(int64(100)))
+	f.call("PATCH", "/submissions/"+first.Submission.ID,
+		`{"expected_version":1,"patch":{"counts":{"total_qty":99,"qualified_qty":99}}}`, 200)
+	check("OPEN", 1_200, 99, new(int64(100)))
+	f.save(oqc.ID, qtyContent(1, 1))
+	check("CLOSED", 1_200, 100, new(int64(100)))
+	if !bytes.Equal(snapshot, f.call("GET", snapshotPath, "", 200).Data) {
+		t.Fatal("later changes altered the OQC threshold or status at the saved event boundary")
+	}
 }
 
 func TestMeasurementRouteCompletionAndRollback(t *testing.T) {
@@ -103,7 +163,7 @@ func TestMeasurementRouteCompletionAndRollback(t *testing.T) {
 	if limit.Details["total_qty"] != float64(101) {
 		t.Fatal("expected combined branch total", limit)
 	}
-	f.call("PATCH", "/submissions/"+measurePending.Submission.ID, `{"expected_version":1,"patch":{"counts":{"total_qty":10,"qualified_qty":4}}}`, 200)
+	f.call("PATCH", "/submissions/"+measurePending.Submission.ID, `{"expected_version":1,"patch":{"counts":{"total_qty":10,"qualified_qty":4},"lines":[{"seq":1,"defects":{"prick":{"concave":6}}}]}}`, 200)
 	groups := f.lotGroups(lot.ID)
 	for _, code := range []string{combinedOperation, measureOperation, oqcOperation} {
 		if g := groups[code].Group; g.State != "CLOSED" || g.CloseKind != "AUTO" {
@@ -141,9 +201,9 @@ func TestMeasurementRouteCompletionAndRollback(t *testing.T) {
 	report := "/reports/product-lots/" + lot.ID
 	before := f.call("GET", report, "", 200).Data
 	for _, rejected := range []struct{ method, path, body string }{
-		{"PATCH", arcFirst.Submission.ID, `{"expected_version":1,"patch":{"counts":{"qualified_qty":89}}}`},
+		{"PATCH", arcFirst.Submission.ID, `{"expected_version":1,"patch":{"counts":{"qualified_qty":89},"lines":[{"seq":1,"defects":{"prick":{"concave":1}}}]}}`},
 		{"POST", arcPending.Submission.ID + "/cancel", `{"expected_version":2,"reason":"前序取消"}`},
-		{"PATCH", dmc.Submission.ID, `{"expected_version":1,"patch":{"counts":{"qualified_qty":45}}}`},
+		{"PATCH", dmc.Submission.ID, `{"expected_version":1,"patch":{"counts":{"qualified_qty":45},"lines":[{"seq":1,"defects":{"prick":{"concave":5}}}]}}`},
 		{"POST", dmc.Submission.ID + "/cancel", `{"expected_version":1,"reason":"前序取消"}`},
 	} {
 		requireReason(t, f.call(rejected.method, "/submissions/"+rejected.path, rejected.body, 422), "total_qty_exceeds_previous_operation_qualified_qty")
